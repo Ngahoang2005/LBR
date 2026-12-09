@@ -16,3 +16,5 @@ __pycache__/
 *.tar
 *.tar.gz
 *.arc
+data/datasets
+logs/dump/

@@ -90,7 +90,7 @@ def _train(args):
     return sum(cnn_curve["top1"]) / len(cnn_curve["top1"])
 
 
-RESUME_ATTRS = ["_network", "_old_network", "old_ae", "_class_means", "_xp_means", "_xp_covs", "_cur_task",
+RESUME_ATTRS = ["_network", "_old_network", "old_ae", "_class_means", "_class_covs", "_xp_means", "_xp_covs", "_cur_task",
                 "_known_classes", "_total_classes", "_xp_center", "_sdc_prev"]
 
 

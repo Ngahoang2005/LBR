@@ -6,7 +6,9 @@ Bo nho lop cu (models/lbr.py): Gauss N(mu'_c, Sigma'_c) cua x'_CLS (dau vao nhan
 - Lop moi: mu' tu anh train, Sigma' vay hinh dang (lbr_n0, lbr_tau). lbr_borrow_center: cos vay tinh sau khi tru tam
   x' cua du lieu task 0, lbr_tau_match: tau chon lai de so nguon hieu dung nhu ban khong tru tam; lbr_jitter_rel:
   jitter 1e-3 tr(Sigma')/d thay cho 1e-3.
-- Lop cu: sau moi task, mu' dich theo SDC tinh tren x' cua anh task moi qua model cu va moi; kernel Gauss bang thong
+- Bu drift lop cu (bao cao LBR v2): "sts": true -> STS (models/sts.py) o ca f va x' (van chuyen mean + covariance,
+  mau doi khang chi o f); "sts": false -> SDC nhu duoi.
+- Lop cu (sts false): sau moi task, mu' dich theo SDC tinh tren x' cua anh task moi qua model cu va moi; kernel Gauss bang thong
   lbr_sdc_sigma (so, mac dinh 4 nhu o f) hoac "adaptive" (median khoang cach tu mean lop cu toi anh gan nhat).
 - lbr_diag (mac dinh bat, khong doi ket qua): log [DIAG] moi task: SDC (bang thong, so anh hieu dung), do nen cos giua
   cac mean, phan phuong sai cua vai chieu lon nhat va dieu kien cua Sigma', khoang cach h(mu') - mean mau day xuoi, ti
@@ -33,7 +35,9 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from models.base import BaseLearner
-from models.lbr import borrowed_shapes, head_from_xprime, kernel_ess, sdc_bandwidth, train_ca_push, xprime
+from models.sts import adversarial_probes, sts_config, sts_update
+from models.lbr import (borrowed_shapes, head_from_xprime, kernel_ess, moment_match_maps, sdc_bandwidth,
+                        train_ca_push, xprime)
 from utils.inc_net import SimpleVitNet
 from utils.loss import AngularPenaltySMLoss
 from utils.toolkit import AutoencoderSigmoid, log_count_parameter, preserve_rng, tensor2numpy
@@ -68,6 +72,15 @@ class Learner(BaseLearner):
         assert self.lbr_trunk in ("none", "ae", "id"), self.lbr_trunk
         self.lbr_md, self.lbr_md_T = float(args.get("lbr_md", 0.0)), float(args.get("lbr_md_T", 2.0))
         self._md = None
+        self.use_sts = bool(args.get("sts", False))
+        self.sts_cfg = sts_config(args) if self.use_sts else None
+        self.use_rae = bool(args.get("rae", True))
+        self._class_covs = None
+        lbr_ca = args.get("lbr_ca", "xprime")
+        if lbr_ca != "xprime":
+            raise NotImplementedError("chi ho tro lbr_ca = xprime (CA o tang x')")
+        if "lbr_s" in args and "lbr_ca_s" not in args:
+            args["lbr_ca_s"] = args["lbr_s"]
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -119,7 +132,10 @@ class Learner(BaseLearner):
         if self._cur_task > 0:
             self._network.to(self._device)
             train_embeddings_old, _ = self.extract_features(self.train_loader, self._network, None)
-            xp_old = self._xp_embed(data_manager, self._old_network)
+            xp_old, f_old, y_probe = self._xp_embed(data_manager, self._old_network)
+            if self.use_sts and self.args['ssca'] is True:
+                with preserve_rng():
+                    self._sts_start(data_manager, f_old)
             if self.lbr_md > 0:
                 self._md_setup()
             if self.args["gamma"] > 0 and self.args.get("lbr_orth_proto", "f") == "push":
@@ -141,13 +157,18 @@ class Learner(BaseLearner):
             # SDC: dich mean lop cu (f va x') theo dich chuyen feature cua anh task moi qua model cu -> model moi
             K = self._known_classes
             train_embeddings_new, _ = self.extract_features(self.train_loader, self._network, None)
-            if self.args['ssca'] is True:
-                self._class_means[:K] += self.displacement(train_embeddings_old, train_embeddings_new,
-                                                           self._class_means[:K], 4.0)
-            self._xp_sdc(xp_old, self._xp_embed(data_manager, self._network))
+            xp_new, f_new, _ = self._xp_embed(data_manager, self._network)
+            if self.args['ssca'] is True and self.use_sts:
+                with preserve_rng():
+                    self._sts_end(f_old, f_new, xp_old, xp_new, y_probe)
+            else:
+                if self.args['ssca'] is True:
+                    self._class_means[:K] += self.displacement(train_embeddings_old, train_embeddings_new,
+                                                               self._class_means[:K], 4.0)
+                self._xp_sdc(xp_old, xp_new)
 
-        self._compute_class_mean(data_manager)
         with preserve_rng():
+            self._f_class_stats(data_manager)
             self._lbr_class_stats(data_manager)
             if self.lbr_diag:
                 self._lbr_diagnose()
@@ -223,7 +244,11 @@ class Learner(BaseLearner):
             scheduler.step()
 
             train_acc = np.around(tensor2numpy(correct) * 100 / total, decimals=2)
-            test_acc = self._compute_accuracy(self._network, test_loader)
+            if self.args.get("eval_every_epoch", False) or epoch + 1 == self.tuned_epochs:
+                test_acc = self._compute_accuracy(self._network, test_loader)
+            else:   # bo danh gia giua chung (chi de in); tieu thu RNG nhu mot lan tao iterator test loader
+                torch.empty((), dtype=torch.int64).random_()
+                test_acc = float("nan")
             info ="Task {}, Epoch {}/{} => Loss {:.3f}, Loss_c {:.3f}, Losses_rt {:.3f}, Train_accy {:.2f}, Test_accy {:.2f}".format(
                 self._cur_task,
                 epoch + 1,
@@ -239,7 +264,7 @@ class Learner(BaseLearner):
 
     def _inc_loss(self, features, features_old, proj=True):
         """beta * MSE(features, P(features_old)) + L_orth (gamma); P = RAE (old_ae) neu proj, khong thi dong nhat."""
-        P = self.old_ae if proj else (lambda u: u)
+        P = self.old_ae if (proj and self.use_rae) else (lambda u: u)
         features_old = P(features_old)
         loss_align = nn.MSELoss()(features, features_old)
         if self.args["gamma"] == 0:
@@ -324,16 +349,20 @@ class Learner(BaseLearner):
 
     @torch.no_grad()
     def _xp_embed(self, data_manager, network):
-        """x'_CLS cua anh train task hien tai (transform test, thu tu co dinh) qua network, RNG giu nguyen."""
+        """(x'_CLS, f, nhan) cua anh train task hien tai (transform test, thu tu co dinh) qua network, RNG giu nguyen."""
         net = network.module if hasattr(network, "module") else network
         was = net.training
         net.eval()
         ds = data_manager.get_dataset(np.arange(self._known_classes, self._total_classes), source="train", mode="test")
+        xs, fs, ys = [], [], []
         with preserve_rng():
-            out = torch.cat([xprime(net.convnet, x.to(self._device)).double().cpu()
-                             for _, x, _ in DataLoader(ds, batch_size=64, shuffle=False, num_workers=4)])
+            for _, x, y in DataLoader(ds, batch_size=64, shuffle=False, num_workers=4):
+                xp = xprime(net.convnet, x.to(self._device))
+                xs.append(xp.double().cpu())
+                fs.append(head_from_xprime(net.convnet, xp).double().cpu())
+                ys.append(y)
         net.train(was)
-        return out
+        return torch.cat(xs), torch.cat(fs), torch.cat(ys)
 
     @torch.no_grad()
     def _lbr_class_stats(self, data_manager):
@@ -376,6 +405,105 @@ class Learner(BaseLearner):
             logging.info("[DIAG] task %d: phuong sai theo chieu cua x': top5 chieu chiem %.1f%% (toan bo), %.1f%% (trong "
                          "lop); chieu lon nhat/median %.1f", self._cur_task, 100 * float(v.topk(5).values.sum() / v.sum()),
                          100 * float(vw.topk(5).values.sum() / vw.sum()), float(vw.max() / vw.median()))
+
+    @torch.no_grad()
+    def eval_task(self):
+        """Danh gia: head sau CA (nhu cu) va, neu eval_ens_lda, LDA tu thong ke f (mean + covariance gop, ridge tb
+        duong cheo) va to hop z-score 0.5/0.5. Chi mot lan duyet test loader (RNG nhu _eval_cnn); log ca ba do chinh
+        xac moi task ([EVAL]); ket qua tra ve la to hop neu bat, khong thi head."""
+        if not self.args.get("eval_ens_lda", False):
+            return super().eval_task()
+        net = self._network.module if hasattr(self._network, "module") else self._network
+        net.eval()
+        T, dev = self._total_classes, self._device
+        MU = torch.as_tensor(np.asarray(self._class_means[:T]), dtype=torch.float64).to(dev)
+        S = torch.zeros(self.feature_dim, self.feature_dim, dtype=torch.float64, device=dev)
+        for i in range(0, T, 32):
+            S += self._class_covs[i:i + 32].to(dev, torch.float64).sum(0)
+        S /= T
+        S += torch.diagonal(S).mean() * torch.eye(S.size(0), dtype=S.dtype, device=dev)
+        PM = torch.linalg.solve(S, MU.t())                                   # d x T
+        bias = -0.5 * (MU * PM.t()).sum(1)
+        z = lambda L: (L - L.mean(1, keepdim=True)) / L.std(1, keepdim=True).clamp_min(1e-12)
+        preds = {"CA": [], "LDA": [], "ENS": []}
+        ens_topk, y_true = [], []
+        for _, (_, x, y) in enumerate(self.test_loader):
+            f = net.extract_vector(x.to(dev))
+            l_ca = net.fc(f)["logits"][:, :T].double()
+            l_lda = f.double() @ PM + bias
+            l_ens = 0.5 * z(l_ca) + 0.5 * z(l_lda)
+            for k, L in (("CA", l_ca), ("LDA", l_lda), ("ENS", l_ens)):
+                preds[k].append(L.argmax(1).cpu())
+            ens_topk.append(torch.topk(l_ens, k=self.topk, dim=1)[1].cpu().numpy())
+            y_true.append(y.numpy())
+        y_true = np.concatenate(y_true)
+        yt = torch.as_tensor(y_true)
+        K = self._known_classes
+        msg = []
+        for k, p in preds.items():
+            p = torch.cat(p)
+            acc = lambda m: float((p[m] == yt[m]).float().mean() * 100) if m.any() else float("nan")
+            msg.append("%s %.2f (cu %.2f, moi %.2f)" % (k, acc(yt >= 0), acc(yt < K), acc(yt >= K)))
+        logging.info("[EVAL] task %d: %s", self._cur_task, "; ".join(msg))
+        return self._evaluate(np.concatenate(ens_topk), y_true)
+
+    @torch.no_grad()
+    def _f_class_stats(self, data_manager):
+        """Mean va covariance (+1e-3 I) cua f cho moi lop moi (anh train, transform test), nhu V2."""
+        K, T, d = self._known_classes, self._total_classes, self.feature_dim
+        means, covs = np.zeros((T, d)), torch.zeros((T, d, d))
+        if K > 0:
+            means[:K], covs[:K] = self._class_means[:K], self._class_covs[:K]
+        net = self._network.module if hasattr(self._network, "module") else self._network
+        was = net.training
+        net.eval()
+        I = torch.eye(d, dtype=torch.float64)
+        for c in range(K, T):
+            _, _, ds = data_manager.get_dataset(np.arange(c, c + 1), source="train", mode="test", ret_data=True)
+            X = torch.cat([net.extract_vector(x.to(self._device)).double().cpu()
+                           for _, x, _ in DataLoader(ds, batch_size=64, shuffle=False, num_workers=4)])
+            means[c] = X.mean(0).numpy()
+            covs[c] = ((torch.cov(X.t()) if X.size(0) > 1 else torch.zeros(d, d, dtype=torch.float64)) + 1e-3 * I).float()
+        net.train(was)
+        self._class_means, self._class_covs = means, covs
+
+    def _sts_start(self, data_manager, f_old):
+        """Dau task (STS o f): buoc E tren f cua anh moi qua model cu, mau doi khang cho lop thieu khoi luong."""
+        K = self._known_classes
+        net = self.old_network_module_ptr
+        ds = data_manager.get_dataset(np.arange(self._known_classes, self._total_classes), source="train", mode="test")
+
+        class Lazy:   # anh theo chi so, khong giu toan bo tap trong RAM
+            def __getitem__(_, idx):
+                return torch.stack([ds[int(i)][1] for i in idx])
+
+        x_adv, f_adv, r0, n_low = adversarial_probes(net, Lazy(), f_old, self._class_means[:K], self._class_covs[:K],
+                                                     self.sts_cfg, self._device)
+        self._sts = {"x_adv": x_adv, "f_adv": f_adv, "r0": r0.cpu(), "n_low": n_low}
+
+    def _sts_end(self, f_old, f_new, xp_old, xp_new, y_probe):
+        """Cuoi task: STS o f (tap do = anh moi + mau doi khang) va o x' (chi anh moi)."""
+        K, n = self._known_classes, f_old.size(0)
+        st = self._sts
+        X, Y = f_old, f_new
+        if st["x_adv"] is not None:
+            net = self._network.module if hasattr(self._network, "module") else self._network
+            was = net.training
+            net.eval()
+            with torch.no_grad():
+                fa = torch.cat([net.extract_vector(st["x_adv"][i:i + 64].to(self._device).float()).double().cpu()
+                                for i in range(0, len(st["x_adv"]), 64)])
+            net.train(was)
+            X, Y = torch.cat([f_old, st["f_adv"].double()]), torch.cat([f_new, fa])
+        mu, cov, _ = sts_update(X, Y, y_probe, n, self._class_means[:K], self._class_covs[:K], self.sts_cfg,
+                                self._device, r0=st["r0"], tag=" f")
+        self._class_means[:K], self._class_covs[:K] = mu.numpy(), cov
+        self._sdc_prev = np.asarray(self._xp_means[:K]).copy()
+        mu, cov, _ = sts_update(xp_old, xp_new, y_probe, n, self._xp_means[:K], self._xp_covs[:K], self.sts_cfg,
+                                self._device, tag=" x'")
+        self._xp_means[:K], self._xp_covs[:K] = mu.numpy(), cov
+        self._sts = None
+        torch.cuda.empty_cache()
 
     def _xp_sdc(self, xp_old, xp_new):
         """SDC tai x': dich mu' lop cu theo dich chuyen x' cua anh task moi (model cu -> moi), bang thong co dinh hoac
@@ -465,8 +593,20 @@ class Learner(BaseLearner):
         ca = {"scale": float(self.args["scale"]), "init_lr": float(self.init_lr), "weight_decay": self.weight_decay,
               "ca_epochs": int(ca_epochs), "samples": int(self.args.get("ca_samples", 256))}
         gen = torch.Generator(device=dev).manual_seed(1000 * int(self.args.get("ca_seed", 0)) + t)
+        match = None
+        if self.args.get("lbr_ca_match", False):
+            g2 = torch.Generator(device=dev).manual_seed(1000 * int(self.args.get("ca_seed", 0)) + 777 + t)
+            MUf = torch.as_tensor(np.asarray(self._class_means[:T]), dtype=torch.float32).to(dev)
+            mpf, Tm = moment_match_maps(net.convnet, MU, L, MUf, self._class_covs[:T], g2,
+                                        n_mc=int(self.args.get("lbr_ca_match_mc", 2048)))
+            match = (MUf, mpf, Tm)
+            logging.info("[LBR] task %d: CA khop moment voi thong ke f (%d mau MC/lop), |m_pf - mu_f| tb %.4f", t,
+                         int(self.args.get("lbr_ca_match_mc", 2048)), float((mpf - MUf).norm(dim=1).mean()))
+        if self.args.get("diag_dump", False) and t > 0:
+            self._diag_dump(net, W0, MU, L, kap, ca)
         with preserve_rng():
-            W = train_ca_push(net.convnet, W0, MU, L, kap, ca, gen)
+            W = train_ca_push(net.convnet, W0, MU, L, kap, ca, gen, match=match)
+        del match
         del L
         fc.load_state_dict({k: w.to(sd[k].dtype) for k, w in zip(keys, torch.split(W, [sd[k].size(0) for k in keys]))})
         self._ca_ghost_rng(T, ca_epochs, W0.size(1))
@@ -474,6 +614,42 @@ class Learner(BaseLearner):
             acc = self._compute_accuracy(self._network, self.test_loader)
         logging.info("CA Task {} o tang x' ({} mau/lop, kappa {}, s {}): Test_accy {:.3f}".format(
             t, ca["samples"], kappa, s_ca, acc))
+        torch.cuda.empty_cache()
+
+
+    @torch.no_grad()
+    def _diag_dump(self, net, W0, MU, L, kap, ca):
+        """Chi chan doan (diag_dump): luu trang thai ngay truoc CA de chay lai CA offline. RNG giu nguyen, ket qua khong
+        doi. Gom: dac trung that (x', f) cua anh train moi lop da thay qua mang hien tai (oracle), f test, thong ke da
+        luu (x' va f), W0, kappa, khoi cuoi + norm."""
+        import copy, os
+        dev, T, t = self._device, self._total_classes, self._cur_task
+        was = net.training
+        net.eval()
+        out = {}
+        with preserve_rng():
+            for split, mode in (("train", "test"), ("test", "test")):
+                ds = self.data_manager.get_dataset(np.arange(0, T), source=split, mode=mode)
+                xs, fs, ys = [], [], []
+                for _, x, y in DataLoader(ds, batch_size=128, shuffle=False, num_workers=8):
+                    xp = xprime(net.convnet, x.to(dev))
+                    if split == "train":
+                        xs.append(xp.half().cpu())
+                    fs.append(head_from_xprime(net.convnet, xp).float().cpu())
+                    ys.append(y)
+                if split == "train":
+                    out["xp_tr"] = torch.cat(xs)
+                out["f_" + split[:2]], out["y_" + split[:2]] = torch.cat(fs), torch.cat(ys)
+        out.update(t=t, T=T, W0=W0.cpu(), MU=MU.cpu(), L=L.cpu(), kap=None if kap is None else kap.cpu(), ca=ca,
+                   MUf=torch.as_tensor(np.asarray(self._class_means[:T]), dtype=torch.float32),
+                   covf=torch.as_tensor(np.asarray(self._class_covs[:T]), dtype=torch.float32),
+                   known=self._known_classes, blk=copy.deepcopy(net.convnet.blocks[-1]).cpu(),
+                   norm=copy.deepcopy(net.convnet.norm).cpu())
+        d = self.args.get("diag_dir", "logs/dump") + "/" + self.args["prefix"]
+        os.makedirs(d, exist_ok=True)
+        torch.save(out, "%s/task%02d.pt" % (d, t))
+        logging.info("[DUMP] task %d -> %s/task%02d.pt (%d train, %d test)", t, d, t, len(out["y_tr"]), len(out["y_te"]))
+        net.train(was)
         torch.cuda.empty_cache()
 
 
