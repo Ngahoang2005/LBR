@@ -145,10 +145,40 @@ def kernel_ess(Y_old, mu_old, sigma):
 
 
 # ---------------------------------------------------------------------- CA o tang x'
-def train_ca_push(vit, W0, MU, L, kap, a, gen, chunk=16384):
+def psd_power(S, p):
+    """S^p cho S doi xung nua xac dinh duong (tri rieng chan duoi o 1e-12 tb)."""
+    ev, U = torch.linalg.eigh(S)
+    ev = ev.clamp_min(1e-12 * float(ev.abs().mean()))
+    return (U * ev.pow(p)) @ U.t()
+
+
+@torch.no_grad()
+def moment_match_maps(vit, MU, L, MUf, covf, gen, n_mc=2048, ridge=1e-4):
+    """Ket hop voi replay Gauss o f (bo nho kieu RSIAT/V2): moi lop, uoc luong mean m_c va covariance C_c cua phan
+    phoi day xuoi h(x'), x' ~ N(mu'_c, Sigma'_c) (n_mc mau Monte Carlo, generator rieng), roi tra phep bien doi tuyen
+    tinh T_c = C_c^{-1/2} Sigma_f,c^{1/2} sao cho mu_f,c + (h - m_c) T_c co dung mean / covariance da luu o f, giu hinh
+    dang bac cao do mang sinh ra. MUf: C x d; covf: C x d x d (CPU). Tra (m: C x d, T: C x d x d, float32)."""
+    C, d = MU.shape
+    dev = MU.device
+    m = torch.empty(C, d, device=dev)
+    T = torch.empty(C, d, d, device=dev)
+    I = torch.eye(d, device=dev, dtype=torch.float64)
+    for c in range(C):
+        Z = torch.randn(n_mc, d, device=dev, generator=gen)
+        H = head_from_xprime(vit, MU[c] + Z @ L[c].t()).double()
+        mc = H.mean(0)
+        Cc = torch.cov(H.t())
+        Cc = Cc + ridge * torch.diagonal(Cc).mean() * I
+        T[c] = (psd_power(Cc, -0.5) @ psd_power(covf[c].to(dev, torch.float64), 0.5)).float()
+        m[c] = mc.float()
+    return m, T
+
+
+def train_ca_push(vit, W0, MU, L, kap, a, gen, chunk=16384, match=None):
     """Moi epoch sinh B x' gia moi lop tu N(mu'_c, Sigma'_c) (RNG rieng gen), day qua khoi cuoi hien tai -> f gia, roi
     train lai head cosine (moi epoch C buoc, batch B, SGD + cosine). kap (C,) hoac None: dich f gia cua lop c them
-    (kap_c - 1) * mean mau cua lop do. W0: C x d; MU: C x d; L: C x d x d (Cholesky cua Sigma')."""
+    (kap_c - 1) * mean mau cua lop do. W0: C x d; MU: C x d; L: C x d x d (Cholesky cua Sigma').
+    match = (MUf, m, T) (moment_match_maps): f gia <- MUf_c + (f gia - m_c) T_c truoc kappa."""
     C, d = MU.shape
     B = int(a.get("samples", 256))
     W = W0.clone().requires_grad_(True)
@@ -167,6 +197,11 @@ def train_ca_push(vit, W0, MU, L, kap, a, gen, chunk=16384):
                 X = (MU[i:j, None, :] + torch.einsum("cij,cnj->cni", L[i:j], Z)).reshape(-1, d)
                 Fx[i:j] = head_from_xprime(vit, X).float().reshape(j - i, B, d)
             del Z, X
+            if match is not None:
+                MUf, mpf, Tm = match
+                for i in range(0, C, 32):
+                    Fx[i:i + 32] = MUf[i:i + 32, None, :] + torch.bmm(Fx[i:i + 32] - mpf[i:i + 32, None, :],
+                                                                     Tm[i:i + 32])
             if kap is not None:
                 Fx = Fx + (kap.to(Fx) - 1.0)[:, None, None] * Fx.mean(1, keepdim=True)
             p = torch.randperm(C * B, device=W.device, generator=gen)
