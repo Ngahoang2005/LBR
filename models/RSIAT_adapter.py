@@ -185,13 +185,16 @@ class Learner(BaseLearner):
         self._network.to(self._device)
         if self._cur_task == 0:
             self.tuned_epochs = self.args["init_epochs"]
+            mlp = self._mlp_last_params()      # train_mlp_last + lr_mult_mlp: MLP khoi cuoi voi LR rieng
+            mids = {id(q) for q in mlp}
             param_groups = [
-                {'params': self._network.convnet.blocks[-1].parameters(), 'lr': 0.01,
+                {'params': [q for q in self._network.convnet.blocks[-1].parameters() if id(q) not in mids], 'lr': 0.01,
                  'weight_decay': self.args['weight_decay']},
                 {'params': self._network.convnet.blocks[:-1].parameters(), 'lr': 0.01,
                  'weight_decay': self.args['weight_decay']},
                 {'params': self._network.fc.parameters(), 'lr': 0.01, 'weight_decay': self.args['weight_decay']}
-            ]
+            ] + ([{'params': mlp, 'lr': 0.01 * self._lr_mult_mlp, 'weight_decay': self.args['weight_decay']}]
+                 if mlp else [])
 
             if self.args['optimizer'] == 'sgd':
                 optimizer = optim.SGD(param_groups, momentum=0.9, lr=self.init_lr, weight_decay=self.weight_decay)
@@ -205,14 +208,18 @@ class Learner(BaseLearner):
             self.tuned_epochs = self.args['inc_epochs']
             m = float(self.args.get("lr_mult_last", 1.0))      # B6: LR rieng cho adapter khoi cuoi (A_L)
             last = list(self._network.convnet.blocks[-1].adaptmlp.parameters()) if m != 1.0 else []
-            ids = {id(q) for q in last}
+            mlp = self._mlp_last_params()
+            ids = {id(q) for q in last + mlp}
             param_groups = [
-                {'params': [q for q in self._network.convnet.parameters() if id(q) not in ids] if last
-                 else self._network.convnet.parameters(), 'lr': self.init_lr, 'weight_decay': self.weight_decay},
+                {'params': [q for q in self._network.convnet.parameters() if id(q) not in ids]
+                 if (last or mlp) else self._network.convnet.parameters(), 'lr': self.init_lr,
+                 'weight_decay': self.weight_decay},
                 {'params': self._network.fc.parameters(), 'lr': self.init_lr, 'weight_decay': self.weight_decay},
                 {'params': self.old_ae.parameters(), 'lr': self.args['ae_init_lr'],
                  'weight_decay': self.args['ae_weight_decay']},
-            ] + ([{'params': last, 'lr': self.init_lr * m, 'weight_decay': self.weight_decay}] if last else [])
+            ] + ([{'params': last, 'lr': self.init_lr * m, 'weight_decay': self.weight_decay}] if last else []) \
+              + ([{'params': mlp, 'lr': self.init_lr * self._lr_mult_mlp, 'weight_decay': self.weight_decay}]
+                 if mlp else [])
 
             if self.args['optimizer'] == 'sgd':
                 optimizer = optim.SGD(param_groups, momentum=0.9)
@@ -222,6 +229,17 @@ class Learner(BaseLearner):
             scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=self.tuned_epochs, eta_min=self.min_lr)
             log_count_parameter(param_groups)
             self._init_train(train_loader, test_loader, optimizer, scheduler, self.args['warmup_epoch'])
+
+    @property
+    def _lr_mult_mlp(self):
+        return float(self.args.get("lr_mult_mlp", 1.0))
+
+    def _mlp_last_params(self):
+        """Tham so fc1/fc2 khoi cuoi dang train (train_mlp_last) khi lr_mult_mlp != 1, de dat LR rieng; khong thi []."""
+        if not self.args.get("train_mlp_last") or self._lr_mult_mlp == 1.0:
+            return []
+        b = self._network.convnet.blocks[-1]
+        return [q for m in (b.fc1, b.fc2) for q in m.parameters() if q.requires_grad]
 
     def _init_train(self, train_loader, test_loader, optimizer, scheduler, warmup_epoch):
         prog_bar = tqdm(range(self.tuned_epochs))
