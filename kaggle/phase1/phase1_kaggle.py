@@ -48,11 +48,17 @@ def find_assets():
     return None
 
 
-VARIANTS = {"4b": {}, "caf": {"lbr_ca": "f"}, "raefix": {"rae_fix": True}}
+VARIANTS = {"4b": {}, "caf": {"lbr_ca": "f"}, "raefix": {"rae_fix": True}, "rsiat": {}}
+# rsiat = RSIAT goc (config exps/adapter_*.json cua repo), dung cung torch_seed=seed nhu cac run LBR
+RSIAT_CFG = {"omnibenchmark": "exps/adapter_omnibench.json"}
 
 
 def write_config(ds, seed, variant="4b", dump=True):
-    c = json.load(open(os.path.join(REPO, K.CONFIGS[ds])))
+    if variant == "rsiat":
+        c = json.load(open(os.path.join(REPO, RSIAT_CFG.get(ds, f"exps/adapter_{ds}.json"))))
+        dump = False
+    else:
+        c = json.load(open(os.path.join(REPO, K.CONFIGS[ds])))
     tag = "" if variant == "4b" else variant + "_"
     c.update(prefix=f"p1_{tag}{ds}_s{seed}", seed=[seed], torch_seed=seed, diag_dump=dump, diag_dir=DUMP,
              keep_task_ckpt=True, **VARIANTS[variant])
@@ -91,13 +97,15 @@ def main():
     ap.add_argument("--make-code", action="store_true")
     ap.add_argument("--budget-hours", type=float, default=11.0)
     ap.add_argument("--no-keep-dump", action="store_true")
-    ap.add_argument("--variant", default="4b", choices=["4b", "caf", "raefix"],
-                    help="4b = LBR tot nhat; caf = CA bang Gauss o f; raefix = RAE bo Sigmoid, khoi tao dong nhat")
+    ap.add_argument("--variant", default="4b", choices=list(VARIANTS),
+                    help="4b = LBR tot nhat; caf = CA bang Gauss o f; raefix = RAE bo Sigmoid, khoi tao dong nhat; rsiat = RSIAT goc (tu dong --no-dump)")
     ap.add_argument("--no-dump", action="store_true", help="khong diag_dump / khong chay offline (chi run day du)")
     a = ap.parse_args()
     if a.make_code:
         return make_code()
     assert a.seed is not None, "--seed"
+    if a.variant == "rsiat":
+        a.no_dump = True
     deadline = time.time() + a.budget_hours * 3600
     assets = find_assets()
     assert assets, "gan output cua notebook assets (lbr_assets/ hoac rsiat_assets/) lam input"
