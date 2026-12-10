@@ -663,12 +663,10 @@ class Learner(BaseLearner):
                 xs, fs, ys = [], [], []
                 for _, x, y in DataLoader(ds, batch_size=128, shuffle=False, num_workers=8):
                     xp = xprime(net.convnet, x.to(dev))
-                    if split == "train":
-                        xs.append(xp.half().cpu())
+                    xs.append(xp.half().cpu())      # x' ca train va test (test: danh gia khoi cuoi train lai offline)
                     fs.append(head_from_xprime(net.convnet, xp).float().cpu())
                     ys.append(y)
-                if split == "train":
-                    out["xp_tr"] = torch.cat(xs)
+                out["xp_" + split[:2]] = torch.cat(xs)
                 out["f_" + split[:2]], out["y_" + split[:2]] = torch.cat(fs), torch.cat(ys)
         out.update(t=t, T=T, W0=W0.cpu(), MU=MU.cpu(), L=L.cpu(), kap=None if kap is None else kap.cpu(), ca=ca,
                    MUf=torch.as_tensor(np.asarray(self._class_means[:T]), dtype=torch.float32),
