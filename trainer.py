@@ -73,6 +73,8 @@ def _train(args):
             torch.save({"net": model._network.state_dict(), "class_order": list(data_manager._class_order)},
                        os.path.join(args["ckpt_dir"], f"task_{task}.pt"))
         model.after_task()
+        if args.get("keep_task_ckpt", False):
+            _save_light(logfilename + "_task%02d.pt" % task, model, data_manager, cnn_curve, cnn_accy)
 
         logging.info("CNN: {}".format(cnn_accy["grouped"]))
         cnn_curve["top1"].append(cnn_accy["top1"])
@@ -86,12 +88,26 @@ def _train(args):
         logging.info("Average Accuracy (CNN): {}".format(avg))
         _save_resume(resume_path, model, cnn_curve, task)
     if os.path.exists(resume_path):
+        if args.get("keep_task_ckpt", False):    # giu trang thai cuoi (khong co _old_network) de danh gia / chay tiep
+            st = torch.load(resume_path, map_location="cpu", weights_only=False)
+            st["learner"]["_old_network"] = None
+            torch.save(st, logfilename + "_final.pt")
         os.remove(resume_path)
     return sum(cnn_curve["top1"]) / len(cnn_curve["top1"])
 
 
 RESUME_ATTRS = ["_network", "_old_network", "old_ae", "_class_means", "_class_covs", "_xp_means", "_xp_covs", "_cur_task",
                 "_known_classes", "_total_classes", "_xp_center", "_sdc_prev"]
+
+
+def _save_light(path, model, data_manager, cnn_curve, cnn_accy):
+    """Checkpoint nhe sau moi task: tham so khong dong bang (adapter, head), RAE, mean lop o f va x', thu tu lop."""
+    net = model._network.module if hasattr(model._network, "module") else model._network
+    sd = {k: v.detach().cpu() for k, v in net.state_dict().items() if "adaptmlp" in k or k.startswith("fc.")}
+    ae = getattr(model, "old_ae", None)
+    torch.save({"net_trainable": sd, "old_ae": ae.state_dict() if hasattr(ae, "state_dict") else ae,
+                "class_means": getattr(model, "_class_means", None), "xp_means": getattr(model, "_xp_means", None),
+                "class_order": list(data_manager._class_order), "curve": dict(cnn_curve), "accy": cnn_accy}, path)
 
 
 def _save_resume(path, model, cnn_curve, task):

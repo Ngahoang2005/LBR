@@ -207,6 +207,7 @@ def main():
     ap.add_argument("--rp-dim", type=int, default=4096)
     ap.add_argument("--skip-oracle", action="store_true")
     ap.add_argument("--tasks", type=int, nargs="*")
+    ap.add_argument("--compress-to", help="luu ban nen (fp16, bo xp_tr tru task cuoi) cua moi dump vao thu muc nay")
     A = ap.parse_args()
     files = sorted(glob.glob(A.dump.rstrip("/") + "/task*.pt"))
     if A.tasks:
@@ -215,6 +216,15 @@ def main():
     for f in files:
         t0 = time.time()
         D = torch.load(f, map_location="cpu", weights_only=False)
+        if A.compress_to:
+            import os
+            os.makedirs(A.compress_to, exist_ok=True)
+            C = {k: (v.half() if torch.is_tensor(v) and v.is_floating_point() and k in ("covf", "L", "f_tr", "f_te")
+                     else v) for k, v in D.items()}
+            if f != files[-1]:
+                C.pop("xp_tr", None)
+            torch.save(C, os.path.join(A.compress_to, os.path.basename(f)))
+            del C
         t, T, known, a = D["t"], D["T"], D["known"], D["ca"]
         inc = T // (t + 1)
         vit = vit_of(D)

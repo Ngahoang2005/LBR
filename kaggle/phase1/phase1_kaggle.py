@@ -6,13 +6,13 @@ Notebook GPU (Internet tat), input gan vao:
   - output cua notebook code (thu muc lbr_code/LBR, tao bang --make-code o notebook co Internet), hoac lbr_assets moi.
 Cell:
   import glob
-  D = glob.glob('/kaggle/input/**/LBR/kaggle/phase1/phase1_kaggle.py', recursive=True)[0]
+  D = [p for p in glob.glob('/kaggle/input/**/LBR/kaggle/phase1/phase1_kaggle.py', recursive=True) if 'lbr_code' in p][0]
   %run $D --seed 1993
 Notebook code (Internet bat, khong can GPU):
   !git clone -q -b claude/project-thread-erbz3s https://github.com/Ngahoang2005/LBR /tmp/LBR
   %run /tmp/LBR/kaggle/phase1/phase1_kaggle.py --make-code
 Ket qua: /kaggle/working/p1_results/<tap>_s<seed>.json (+ .txt), log o /kaggle/working/LBR/logs, dump task cuoi o
-/kaggle/working/p1_dump_last/ (de thu them offline sau).
+/kaggle/working/p1_dump/<prefix>/taskXX.pt (dump fp16 moi task), checkpoint nhe moi task va _final.pt trong logs.
 """
 import argparse
 import glob
@@ -50,11 +50,33 @@ def find_assets():
 
 def write_config(ds, seed):
     c = json.load(open(os.path.join(REPO, K.CONFIGS[ds])))
-    c.update(prefix=f"p1_{ds}_s{seed}", seed=[seed], torch_seed=seed, diag_dump=True, diag_dir=DUMP)
+    c.update(prefix=f"p1_{ds}_s{seed}", seed=[seed], torch_seed=seed, diag_dump=True, diag_dir=DUMP, keep_task_ckpt=True)
     os.makedirs(os.path.join(K.LBR_DIR, "exps", "phase1"), exist_ok=True)
     rel = f"exps/phase1/p1_{ds}_s{seed}.json"
     json.dump(c, open(os.path.join(K.LBR_DIR, rel), "w"), indent=1)
     return rel, c
+
+
+def du(path):
+    return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(path) for f in fs) / 2 ** 30
+
+
+def trim_output(limit=18.5):
+    """Kaggle giu toi da ~20 GB output: neu vuot, xoa dump nen cua cac task som (giu task cuoi moi tap)."""
+    size = du(WORK)
+    print(f"[output] {size:.1f} GB trong /kaggle/working", flush=True)
+    if size <= limit:
+        return
+    keep = {sorted(glob.glob(d + "/task*.pt"))[-1] for d in glob.glob(os.path.join(WORK, "p1_dump", "*"))
+            if glob.glob(d + "/task*.pt")}
+    for f in sorted(glob.glob(os.path.join(WORK, "p1_dump", "*", "task*.pt")), key=lambda f: os.path.basename(f)):
+        if f in keep:
+            continue
+        size -= os.path.getsize(f) / 2 ** 30
+        os.remove(f)
+        print("[output] xoa", f, flush=True)
+        if size <= limit:
+            return
 
 
 def main():
@@ -117,8 +139,10 @@ def main():
             print(f"[train] {ds}: Avg {sum(curve) / len(curve):.2f} Last {curve[-1]:.2f}", flush=True)
             dump = os.path.join(DUMP, c["prefix"])
             f = open(os.path.join(res_dir, f"{ds}_s{a.seed}.txt"), "w")
-            offl[ds] = (subprocess.Popen([sys.executable, "diag_phase1_offline.py", dump,
-                                          os.path.join(res_dir, f"{ds}_s{a.seed}.json")], cwd=K.LBR_DIR,
+            cmd = [sys.executable, "diag_phase1_offline.py", dump, os.path.join(res_dir, f"{ds}_s{a.seed}.json")]
+            if not a.no_keep_dump:
+                cmd += ["--compress-to", os.path.join(WORK, "p1_dump", os.path.basename(dump))]
+            offl[ds] = (subprocess.Popen(cmd, cwd=K.LBR_DIR,
                                          stdout=f, stderr=subprocess.STDOUT), dump, time.time())
         for ds, (p, dump, t0) in list(offl.items()):
             rc = p.poll()
@@ -127,12 +151,8 @@ def main():
             del offl[ds]
             status[ds] = "done" if rc == 0 else f"OFFLINE FAILED rc={rc}, xem p1_results/{ds}_s{a.seed}.txt"
             print(f"[offline] {ds}: {status[ds]} ({(time.time() - t0) / 60:.0f} phut)", flush=True)
-            files = sorted(glob.glob(dump + "/task*.pt"))
-            if files and not a.no_keep_dump:
-                d = os.path.join(WORK, "p1_dump_last", os.path.basename(dump))
-                os.makedirs(d, exist_ok=True)
-                shutil.copy(files[-1], d)
             shutil.rmtree(dump, ignore_errors=True)
+    trim_output()
     for ds, s in status.items():
         print(f"[status] {ds}: {s}")
     for f in sorted(glob.glob(os.path.join(res_dir, "*.txt"))):
