@@ -90,6 +90,7 @@ class Learner(BaseLearner):
         assert self.moe_router in ("none", "kl", "ce", "real"), self.moe_router
         self.moe_old_lr = float(args.get("moe_old_lr", 0.0))   # >0: expert cu hoc tiep voi lr * moe_old_lr
         self._task_bounds, self._rr = [], None
+        self.moe_train_route = args.get("moe_train_route", "soft")   # hard: anh task t chi qua expert t khi train
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -274,7 +275,13 @@ class Learner(BaseLearner):
 
             for i, (_, inputs, targets) in enumerate(train_loader):
                 inputs, targets = inputs.to(self._device), targets.to(self._device)
+                hard = self.moe and self.moe_train_route == "hard"
+                if hard:
+                    self._moe_mod.route = torch.full((inputs.size(0),), self._moe_mod.n_experts - 1,
+                                                     dtype=torch.long, device=self._device)
                 logits, loss_c, loss_rt = self._compute_rt_loss(inputs, targets, epoch, warmup_epoch)
+                if hard:
+                    self._moe_mod.route = None
                 loss = loss_c + loss_rt
                 optimizer.zero_grad()
                 loss.backward()
@@ -411,6 +418,7 @@ class Learner(BaseLearner):
         tb = torch.tensor(self._task_bounds, device=dev)
         n = {"all": 0, "old": 0}
         acc, acc_or, acc_or_old, route_ok, g_true, g_new_old, old_n = 0, 0, 0, 0, 0.0, 0.0, 0
+        spread = 0.0
         with preserve_rng():
             for _, x, y in self.test_loader:
                 x, y = x.to(dev), y.to(dev)
@@ -422,6 +430,9 @@ class Learner(BaseLearner):
                 p_or = net.fc(head_from_xprime(net.convnet, xp))["logits"][:, :T].argmax(1)
                 moe.route = None
                 old = task < t
+                if moe.n_experts > 1:
+                    outs = torch.stack([E(xp[:, None], add_residual=False)[:, 0] for E in moe.experts])  # E x B x d
+                    spread += float((outs - outs.mean(0)).norm(dim=-1).mean() / outs.norm(dim=-1).mean().clamp_min(1e-12)) * y.numel()
                 acc += int((p == y).sum())
                 acc_or += int((p_or == y).sum())
                 acc_or_old += int((p_or == y)[old].sum())
@@ -432,9 +443,9 @@ class Learner(BaseLearner):
                 n["all"] += y.numel()
         N = max(n["all"], 1)
         logging.info("[MOE] task %d: acc %.2f | oracle-route acc %.2f (lop cu %.2f) | router chon dung task %.2f%% | "
-                     "gate tb tren expert dung %.3f | gate lop cu tren expert moi nhat %.3f", t, 100 * acc / N,
+                     "gate tb tren expert dung %.3f | gate lop cu tren expert moi nhat %.3f | do khac expert %.3f", t, 100 * acc / N,
                      100 * acc_or / N, 100 * acc_or_old / max(old_n, 1), 100 * route_ok / N, g_true / N,
-                     g_new_old / max(old_n, 1))
+                     g_new_old / max(old_n, 1), spread / N)
 
     def _inc_loss(self, features, features_old, proj=True):
         """beta * MSE(features, P(features_old)) + L_orth (gamma); P = RAE (old_ae) neu proj, khong thi dong nhat."""

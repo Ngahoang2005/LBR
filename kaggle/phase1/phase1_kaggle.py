@@ -55,6 +55,10 @@ VARIANTS = {"4b": {}, "caf": {"lbr_ca": "f"}, "raefix": {"rae_fix": True}, "rsia
 for _r in ("none", "kl", "ce", "real"):
     VARIANTS["moe_" + _r] = {"lbr_moe": True, "moe_router": _r}
 VARIANTS["moe_cepl"] = {"lbr_moe": True, "moe_router": "ce", "moe_old_lr": 0.1}
+# v2: expert moi khoi tao 0, scale adapter khoi cuoi 1.0, anh task t chi qua expert t khi train (expert chuyen biet)
+for _r in ("ce", "real", "kl"):
+    VARIANTS["moe2_" + _r] = {"lbr_moe": True, "moe_router": _r, "moe_init": "zero", "adapter_scale_last": "1.0",
+                              "moe_train_route": "hard"}
 # rsiat = RSIAT goc (config exps/adapter_*.json cua repo), dung cung torch_seed=seed nhu cac run LBR
 RSIAT_CFG = {"omnibenchmark": "exps/adapter_omnibench.json"}
 
