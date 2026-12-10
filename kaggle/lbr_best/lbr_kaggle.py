@@ -74,7 +74,7 @@ def prepare(out=os.path.join(WORK, "lbr_assets")):
     for d in ("data", "wheels", "weights"):
         os.makedirs(os.path.join(out, d), exist_ok=True)
     # LBR code (without git history and old logs), plus this script
-    shutil.copytree(REPO, os.path.join(out, "LBR"), dirs_exist_ok=True,
+    shutil.copytree(REPO, os.path.join(out, "LBR"), dirs_exist_ok=True, symlinks=True,
                     ignore=shutil.ignore_patterns(".git", "logs", "images", "report"))
     shutil.copytree(HERE, os.path.join(out, "scripts"), dirs_exist_ok=True)
     sh(f"{sys.executable} -m pip download -q --no-deps -d {out}/wheels timm==0.6.12 easydict")
@@ -101,7 +101,7 @@ def find_assets():
 
 def setup(assets):
     if not os.path.isdir(LBR_DIR):
-        shutil.copytree(os.path.join(assets, "LBR"), LBR_DIR)
+        shutil.copytree(os.path.join(assets, "LBR"), LBR_DIR, symlinks=True)
     sh(f"{sys.executable} -m pip install -q --no-index --no-deps {assets}/wheels/*")
     hub = os.path.join(TMP, "torch_home", "hub", "checkpoints")
     os.makedirs(hub, exist_ok=True)
