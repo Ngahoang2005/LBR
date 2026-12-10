@@ -50,17 +50,72 @@ DATA = {
 ORDER = ["cifar224", "omnibenchmark", "imagenetr", "cub", "vtab", "imageneta"]  # longest first
 
 
+VIT_URL = ("https://storage.googleapis.com/vit_models/augreg/"
+           "B_16-i21k-300ep-lr_0.001-aug_medium1-wd_0.1-do_0.0-sd_0.0.npz")
+
+
+def find_assets():
+    """Offline bundle made by --prepare (attached as input), or None."""
+    hits = sorted(glob.glob("/kaggle/input/**/rsiat_assets/READY", recursive=True))
+    return os.path.dirname(hits[0]) if hits else None
+
+
+def prepare(out=os.path.join(WORK, "rsiat_assets")):
+    """Run in a notebook WITH Internet (no GPU needed). Its output is the offline bundle."""
+    os.makedirs(os.path.join(out, "data"), exist_ok=True)
+    os.makedirs(os.path.join(out, "wheels"), exist_ok=True)
+    os.makedirs(os.path.join(out, "weights"), exist_ok=True)
+    if not os.path.isdir(os.path.join(out, "RSIAT")):
+        sh(f"git clone -q {RSIAT_URL} {out}/RSIAT && cd {out}/RSIAT && git checkout -q {RSIAT_COMMIT} && rm -rf .git")
+    shutil.copytree(HERE, os.path.join(out, "scripts"), dirs_exist_ok=True)
+    sh(f"{sys.executable} -m pip download -q --no-deps -d {out}/wheels timm==0.6.12 easydict")
+    w = os.path.join(out, "weights", os.path.basename(VIT_URL))
+    if not os.path.exists(w):
+        sh(f"wget -q -O {w} {VIT_URL}")
+    sh(f"{sys.executable} -m pip install -q gdown")
+    for ds, (name, gid, onedrive) in DATA.items():
+        arc = os.path.join(out, "data", name + ".archive")
+        if not os.path.exists(arc):
+            _download(ds, gid, onedrive, arc)
+        print(f"[prepare] {ds}: {os.path.getsize(arc) / 2**30:.2f} GB", flush=True)
+    import torchvision
+    torchvision.datasets.CIFAR100(os.path.join(out, "data"), train=True, download=True)
+    sh(f"rm -rf {out}/data/cifar-100-python")  # keep only the .tar.gz
+    open(os.path.join(out, "READY"), "w").close()
+    sh(f"du -sh {out}/*")
+
+
+def _download(ds, gid, onedrive, arc):
+    try:
+        sh(f"{sys.executable} -m gdown --fuzzy -O {arc} https://drive.google.com/file/d/{gid}/view")
+    except subprocess.CalledProcessError:
+        print(f"[data] {ds}: Google Drive failed, trying OneDrive")
+        sh(f"wget -q -O {arc} '{onedrive}&download=1'")
+
+
 def sh(cmd, **kw):
     print("$", cmd, flush=True)
     return subprocess.run(cmd, shell=True, check=True, **kw)
 
 
-def setup():
-    if not os.path.isdir(RSIAT_DIR):
-        sh(f"git clone -q {RSIAT_URL} {RSIAT_DIR}")
-    sh(f"cd {RSIAT_DIR} && git checkout -q {RSIAT_COMMIT}")
-    sh(f"{sys.executable} -m pip install -q --no-deps timm==0.6.12 && "
-       f"{sys.executable} -m pip install -q easydict gdown")
+def setup(assets):
+    if assets:
+        print("[setup] offline bundle:", assets)
+        if not os.path.isdir(RSIAT_DIR):
+            shutil.copytree(os.path.join(assets, "RSIAT"), RSIAT_DIR)
+        sh(f"{sys.executable} -m pip install -q --no-index --no-deps {assets}/wheels/*")
+        hub = os.path.join(TMP, "torch_home", "hub", "checkpoints")
+        os.makedirs(hub, exist_ok=True)
+        w = os.path.join(hub, os.path.basename(VIT_URL))
+        if not os.path.exists(w):
+            os.symlink(os.path.join(assets, "weights", os.path.basename(VIT_URL)), w)
+        os.environ["TORCH_HOME"] = os.path.join(TMP, "torch_home")
+    else:
+        if not os.path.isdir(RSIAT_DIR):
+            sh(f"git clone -q {RSIAT_URL} {RSIAT_DIR}")
+            sh(f"cd {RSIAT_DIR} && git checkout -q {RSIAT_COMMIT}")
+        sh(f"{sys.executable} -m pip install -q --no-deps timm==0.6.12 && "
+           f"{sys.executable} -m pip install -q easydict gdown")
     # timm 0.6.12 does not import on Python >= 3.11 (mutable dataclass default); patch two lines
     import importlib.util
     spec = importlib.util.find_spec("timm")
@@ -91,9 +146,13 @@ def _find_split_root(top):
     return None
 
 
-def get_data(ds):
+def get_data(ds, assets=None):
     if ds == "cifar224":
-        return  # torchvision downloads CIFAR-100 by itself
+        tgz = os.path.join(assets or "", "data", "cifar-100-python.tar.gz")
+        if assets and not os.path.isdir(os.path.join(DATA_DIR, "cifar-100-python")):
+            shutil.copy(tgz, DATA_DIR)
+            shutil.unpack_archive(os.path.join(DATA_DIR, "cifar-100-python.tar.gz"), DATA_DIR)
+        return  # otherwise torchvision downloads CIFAR-100 by itself
     name, gid, onedrive = DATA[ds]
     target = os.path.join(DATA_DIR, name)
     if os.path.isdir(os.path.join(target, "train")):
@@ -103,13 +162,9 @@ def get_data(ds):
             os.symlink(d, target)
             print(f"[data] {ds}: using {d}")
             return
-    arc = os.path.join(TMP, f"{name}.archive")
+    arc = os.path.join(assets, "data", f"{name}.archive") if assets else os.path.join(TMP, f"{name}.archive")
     if not os.path.exists(arc):
-        try:
-            sh(f"{sys.executable} -m gdown --fuzzy -O {arc} https://drive.google.com/file/d/{gid}/view")
-        except subprocess.CalledProcessError:
-            print(f"[data] {ds}: Google Drive failed, trying OneDrive")
-            sh(f"wget -q -O {arc} '{onedrive}&download=1'")
+        _download(ds, gid, onedrive, arc)
     out = os.path.join(TMP, f"{name}_x")
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
@@ -118,7 +173,8 @@ def get_data(ds):
     root = _find_split_root(out)
     assert root, f"no train/ and test/ inside the {ds} archive"
     os.rename(root, target)
-    os.remove(arc)
+    if not assets:
+        os.remove(arc)
     n_tr = len(os.listdir(os.path.join(target, "train")))
     n_te = len(os.listdir(os.path.join(target, "test")))
     print(f"[data] {ds}: {n_tr} train classes, {n_te} test classes in {target}")
@@ -146,16 +202,21 @@ def main():
     ap.add_argument("--parallel", type=int, default=1, help="jobs at once on the GPU")
     ap.add_argument("--budget-hours", type=float, default=11.3)
     ap.add_argument("--grad-ckpt", default="auto")
+    ap.add_argument("--prepare", action="store_true", help="only build the offline bundle (needs Internet)")
     a = ap.parse_args()
+    if a.prepare:
+        os.makedirs(TMP, exist_ok=True)
+        return prepare()
     os.makedirs(TMP, exist_ok=True)
     t_start = time.time()
     deadline = t_start + a.budget_hours * 3600
 
-    setup()
+    assets = find_assets()
+    setup(assets)
     resume_dirs = restore_from_inputs()
     jobs = [(d, s) for d in sorted(a.datasets, key=ORDER.index) for s in a.seeds]
     for d in dict.fromkeys(d for d, _ in jobs):
-        get_data(d)
+        get_data(d, assets)
 
     ckpt_dir = os.path.join(WORK, "ckpt")
     res_dir = os.path.join(WORK, "results")
