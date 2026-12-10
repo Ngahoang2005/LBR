@@ -42,7 +42,7 @@ def _train(args):
         ],
     )
 
-    _set_random()
+    _set_random(int(args.get("torch_seed", 1)))
     _set_device(args)
     print_args(args)
     data_manager = DataManager(
@@ -126,10 +126,10 @@ def _set_device(args):
     args["device"] = [torch.device("cuda:{}".format(d)) for d in args["device"]]
 
 
-def _set_random():
-    torch.manual_seed(1)
-    torch.cuda.manual_seed(1)
-    torch.cuda.manual_seed_all(1)
+def _set_random(seed=1):
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
