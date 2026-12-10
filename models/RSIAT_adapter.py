@@ -81,6 +81,15 @@ class Learner(BaseLearner):
             raise NotImplementedError("lbr_ca = xprime (CA o tang x') hoac f (ablation: CA bang Gauss o f)")
         if "lbr_s" in args and "lbr_ca_s" not in args:
             args["lbr_ca_s"] = args["lbr_s"]
+        # LBR-MoE: adapter khoi cuoi = MoE (1 expert/task); router hoc lai o moi task theo moe_router:
+        #   none = chi du lieu moi, hang router cu dong bang (kieu SEMA); kl = KL giu routing cu tren x' gia, chi tai
+        #   router (kieu SARA/StaR-MoE); ce = CE tren moi lop qua router -> expert -> f voi x' gia (Gauss) + x' that
+        #   cua batch moi; real = nhu ce nhung x' THAT cua lop cu (oracle, chi de do tran)
+        self.moe = bool(args.get("lbr_moe", False))
+        self.moe_router = args.get("moe_router", "ce")
+        assert self.moe_router in ("none", "kl", "ce", "real"), self.moe_router
+        self.moe_old_lr = float(args.get("moe_old_lr", 0.0))   # >0: expert cu hoc tiep voi lr * moe_old_lr
+        self._task_bounds, self._rr = [], None
 
     def after_task(self):
         self._known_classes = self._total_classes
@@ -118,6 +127,9 @@ class Learner(BaseLearner):
         self._total_classes = self._known_classes + data_manager.get_task_size(self._cur_task)
         self._network.update_fc(data_manager.get_task_size(self._cur_task))
         self._network_module_ptr = self._network
+        self._task_bounds.append(self._total_classes)
+        if self.moe and self._cur_task > 0:
+            self._moe_expand()
         logging.info("Learning on {}-{}".format(self._known_classes, self._total_classes))
 
         train_dataset = data_manager.get_dataset(np.arange(self._known_classes, self._total_classes), source="train",
@@ -147,7 +159,15 @@ class Learner(BaseLearner):
                     self._orth_protos = head_from_xprime(self.old_network_module_ptr.convnet, torch.as_tensor(
                         np.asarray(self._xp_means[:self._known_classes]), dtype=torch.float32).to(self._device)).float()
 
+        if self.moe and self._cur_task > 0:
+            self._router_setup(data_manager)
         self._train(self.train_loader, self.test_loader)
+        if self._rr is not None:
+            logging.info("[MOE] task %d: loss router (%s) tb %.4f, %d experts", self._cur_task, self.moe_router,
+                         self._rr["sum"] / max(self._rr["n"], 1), self._moe_mod.n_experts)
+            self._moe_mod.cache, self._moe_mod.cls = False, None
+            self._rr = None
+            torch.cuda.empty_cache()
         if self._md is not None:
             logging.info("[LBR] task %d: L_MD tb %.4f (lambda %g, T %g, %d mau/buoc)", self._cur_task,
                          self._md["sum"] / max(self._md["n"], 1), self.lbr_md, self.lbr_md_T, self._md["k"])
@@ -208,7 +228,7 @@ class Learner(BaseLearner):
             self.tuned_epochs = self.args['inc_epochs']
             m = float(self.args.get("lr_mult_last", 1.0))      # B6: LR rieng cho adapter khoi cuoi (A_L)
             last = list(self._network.convnet.blocks[-1].adaptmlp.parameters()) if m != 1.0 else []
-            mlp = self._mlp_last_params()
+            mlp = self._mlp_last_params() + self._moe_old_params()
             ids = {id(q) for q in last + mlp}
             param_groups = [
                 {'params': [q for q in self._network.convnet.parameters() if id(q) not in ids]
@@ -218,8 +238,10 @@ class Learner(BaseLearner):
                 {'params': self.old_ae.parameters(), 'lr': self.args['ae_init_lr'],
                  'weight_decay': self.args['ae_weight_decay']},
             ] + ([{'params': last, 'lr': self.init_lr * m, 'weight_decay': self.weight_decay}] if last else []) \
-              + ([{'params': mlp, 'lr': self.init_lr * self._lr_mult_mlp, 'weight_decay': self.weight_decay}]
-                 if mlp else [])
+              + ([{'params': self._mlp_last_params(), 'lr': self.init_lr * self._lr_mult_mlp,
+                   'weight_decay': self.weight_decay}] if self._mlp_last_params() else []) \
+              + ([{'params': self._moe_old_params(), 'lr': self.init_lr * self.moe_old_lr,
+                   'weight_decay': self.weight_decay}] if self._moe_old_params() else [])
 
             if self.args['optimizer'] == 'sgd':
                 optimizer = optim.SGD(param_groups, momentum=0.9)
@@ -256,6 +278,8 @@ class Learner(BaseLearner):
                 loss = loss_c + loss_rt
                 optimizer.zero_grad()
                 loss.backward()
+                if self._rr is not None:
+                    self._router_step(targets)
                 optimizer.step()
                 losses += loss.item()
                 losses_c += loss_c.item()
@@ -283,6 +307,134 @@ class Learner(BaseLearner):
             )
             prog_bar.set_description(info)
         logging.info(info)
+
+    # ------------------------------------------------------------------ LBR-MoE
+    @property
+    def _moe_mod(self):
+        net = self._network.module if hasattr(self._network, "module") else self._network
+        return net.convnet.blocks[-1].adaptmlp
+
+    def _moe_old_params(self):
+        if not (self.moe and self.moe_old_lr > 0 and self._cur_task > 0):
+            return []
+        return [q for e in self._moe_mod.experts[:-1] for q in e.parameters()]
+
+    def _moe_expand(self):
+        """Dau task t >= 1: them expert + hang router moi; expert cu dong bang (tru khi moe_old_lr > 0); moe_router =
+        none thi dong bang ca hang router cu va LN cua router (kieu SEMA)."""
+        moe = self._moe_mod
+        moe.add_expert(self.args.get("moe_init", "copy"))
+        for e in moe.experts[:-1]:
+            for q in e.parameters():
+                q.requires_grad = self.moe_old_lr > 0
+        if self.moe_router == "none":
+            for q in list(moe.rw[:-1]) + list(moe.rb[:-1]) + list(moe.norm.parameters()):
+                q.requires_grad = False
+        logging.info("[MOE] task %d: %d experts (expert cu %s, router %s)", self._cur_task, moe.n_experts,
+                     "hoc lr x%g" % self.moe_old_lr if self.moe_old_lr > 0 else "dong bang", self.moe_router)
+
+    @torch.no_grad()
+    def _router_setup(self, data_manager):
+        """Bo nho cho loss router o task t: Gauss x' lop cu (mu', Cholesky Sigma') hoac x' that cua anh train lop cu
+        qua mang cu (moe_router = real, oracle)."""
+        moe, K, t, dev = self._moe_mod, self._known_classes, self._cur_task, self._device
+        if self.moe_router == "none":
+            return
+        r = {"k": int(self.args.get("moe_k", self.batch_size)), "lam": float(self.args.get("moe_lambda", 1.0)),
+             "sum": 0.0, "n": 0,
+             "gen": torch.Generator(device=dev).manual_seed(1000 * int(self.args.get("ca_seed", 0)) + 900 + t)}
+        if self.moe_router == "real":
+            old = self.old_network_module_ptr
+            ds = data_manager.get_dataset(np.arange(0, K), source="train", mode="test")
+            xs, ys = [], []
+            with preserve_rng():
+                for _, x, y in DataLoader(ds, batch_size=128, shuffle=False, num_workers=4):
+                    xs.append(xprime(old.convnet, x.to(dev)).float())
+                    ys.append(y.to(dev))
+            X, Y = torch.cat(xs), torch.cat(ys)
+            o = torch.argsort(Y)
+            X, Y = X[o], Y[o]
+            cnt = torch.bincount(Y, minlength=K)
+            r.update(X=X, cnt=cnt, start=torch.cumsum(cnt, 0) - cnt)
+            logging.info("[MOE] task %d: oracle x' that cua %d anh lop cu", t, X.size(0))
+        else:
+            r.update(MU=torch.as_tensor(np.asarray(self._xp_means[:K]), dtype=torch.float32).to(dev),
+                     L=self._xp_cholesky(K))
+        ps = list(moe.router_params())
+        if self.args.get("moe_ce_new_expert", False):
+            ps += list(moe.experts[-1].parameters())
+        if self.moe_old_lr > 0:
+            ps += self._moe_old_params()
+        r["params"] = [q for q in ps if q.requires_grad]
+        moe.cache = True
+        self._rr = r
+
+    def _router_step(self, targets):
+        """Cong gradient cua loss router (chi vao r["params"]) vao .grad truoc optimizer.step."""
+        r, moe, K, dev = self._rr, self._moe_mod, self._known_classes, self._device
+        k = r["k"]
+        c = torch.randint(K, (k,), device=dev, generator=r["gen"])
+        if self.moe_router == "real":
+            u = torch.rand(k, device=dev, generator=r["gen"])
+            z = r["X"][r["start"][c] + (u * r["cnt"][c]).long().clamp_max(r["cnt"][c] - 1)]
+        else:
+            eps = torch.randn(k, r["MU"].size(1), device=dev, generator=r["gen"])
+            z = r["MU"][c] + torch.einsum("nij,nj->ni", r["L"][c], eps)
+        if self.moe_router == "kl":
+            with torch.no_grad():
+                p_old = self.old_network_module_ptr.convnet.blocks[-1].adaptmlp.gates(z[:, None])[:, 0]
+                p_old = F.pad(p_old, (0, moe.n_experts - p_old.size(1)))
+            loss = F.kl_div(F.log_softmax(moe.logits(z[:, None])[:, 0], dim=-1), p_old, reduction="batchmean")
+        else:
+            net = self._network_module_ptr
+            Z = torch.cat([z, moe.cls])
+            Y = torch.cat([c, targets])
+            f = head_from_xprime(net.convnet, Z)
+            W = torch.cat([h[0].weight for h in net.fc.heads]).detach()
+            logits = float(self.args["scale"]) * F.linear(F.normalize(f, dim=1), F.normalize(W, dim=1))
+            loss = F.cross_entropy(logits, Y)
+        loss = r["lam"] * loss
+        gs = torch.autograd.grad(loss, r["params"], allow_unused=True)
+        for q, g in zip(r["params"], gs):
+            if g is not None:
+                q.grad = g if q.grad is None else q.grad + g
+        r["sum"] += loss.item()
+        r["n"] += 1
+
+    @torch.no_grad()
+    def _moe_eval(self):
+        """Chan doan MoE tren tap test: acc khi route bang router / bang task-id that (tran), ti le router chon dung
+        expert cua task, khoi luong gate cua lop cu tren expert moi nhat."""
+        net = self._network.module if hasattr(self._network, "module") else self._network
+        net.eval()
+        moe, T, t, dev = self._moe_mod, self._total_classes, self._cur_task, self._device
+        tb = torch.tensor(self._task_bounds, device=dev)
+        n = {"all": 0, "old": 0}
+        acc, acc_or, acc_or_old, route_ok, g_true, g_new_old, old_n = 0, 0, 0, 0, 0.0, 0.0, 0
+        with preserve_rng():
+            for _, x, y in self.test_loader:
+                x, y = x.to(dev), y.to(dev)
+                task = torch.bucketize(y, tb, right=True)
+                xp = xprime(net.convnet, x)
+                g = moe.gates(xp[:, None])[:, 0]
+                p = net.fc(head_from_xprime(net.convnet, xp))["logits"][:, :T].argmax(1)
+                moe.route = task
+                p_or = net.fc(head_from_xprime(net.convnet, xp))["logits"][:, :T].argmax(1)
+                moe.route = None
+                old = task < t
+                acc += int((p == y).sum())
+                acc_or += int((p_or == y).sum())
+                acc_or_old += int((p_or == y)[old].sum())
+                route_ok += int((g.argmax(1) == task).sum())
+                g_true += float(g.gather(1, task[:, None]).sum())
+                g_new_old += float(g[old, -1].sum())
+                old_n += int(old.sum())
+                n["all"] += y.numel()
+        N = max(n["all"], 1)
+        logging.info("[MOE] task %d: acc %.2f | oracle-route acc %.2f (lop cu %.2f) | router chon dung task %.2f%% | "
+                     "gate tb tren expert dung %.3f | gate lop cu tren expert moi nhat %.3f", t, 100 * acc / N,
+                     100 * acc_or / N, 100 * acc_or_old / max(old_n, 1), 100 * route_ok / N, g_true / N,
+                     g_new_old / max(old_n, 1))
 
     def _inc_loss(self, features, features_old, proj=True):
         """beta * MSE(features, P(features_old)) + L_orth (gamma); P = RAE (old_ae) neu proj, khong thi dong nhat."""
@@ -433,6 +585,8 @@ class Learner(BaseLearner):
         """Danh gia: head sau CA (nhu cu) va, neu eval_ens_lda, LDA tu thong ke f (mean + covariance gop, ridge tb
         duong cheo) va to hop z-score 0.5/0.5. Chi mot lan duyet test loader (RNG nhu _eval_cnn); log ca ba do chinh
         xac moi task ([EVAL]); ket qua tra ve la to hop neu bat, khong thi head."""
+        if self.moe:
+            self._moe_eval()
         if not self.args.get("eval_ens_lda", False):
             return super().eval_task()
         net = self._network.module if hasattr(self._network, "module") else self._network

@@ -49,6 +49,12 @@ def find_assets():
 
 
 VARIANTS = {"4b": {}, "caf": {"lbr_ca": "f"}, "raefix": {"rae_fix": True}, "rsiat": {}}
+# LBR-MoE (block cuoi = MoE, 1 expert/task): moe_none = router chi du lieu moi (hang cu dong bang, kieu SEMA);
+# moe_kl = KL giu routing cu tren x' gia tai router (kieu StaR-MoE); moe_ce = CE qua router -> expert -> f (de xuat);
+# moe_real = nhu ce voi x' that lop cu (oracle); moe_cepl = moe_ce + expert cu hoc lr x0.1
+for _r in ("none", "kl", "ce", "real"):
+    VARIANTS["moe_" + _r] = {"lbr_moe": True, "moe_router": _r}
+VARIANTS["moe_cepl"] = {"lbr_moe": True, "moe_router": "ce", "moe_old_lr": 0.1}
 # rsiat = RSIAT goc (config exps/adapter_*.json cua repo), dung cung torch_seed=seed nhu cac run LBR
 RSIAT_CFG = {"omnibenchmark": "exps/adapter_omnibench.json"}
 
@@ -161,8 +167,9 @@ def main():
             log = (f"{K.LBR_DIR}/logs/{c['model_name']}/{c['dataset']}/{init}/{c['increment']}/"
                    f"{c['prefix']}_{a.seed}_{c['convnet_type']}.log")
             curve = K.parse_log(log)
+            moe = [l.strip() for l in open(log) if "[MOE]" in l] if os.path.exists(log) else []
             json.dump({"run": ds, "variant": c["prefix"], "extra": extra, "seed": a.seed, "curve": curve, "avg": sum(curve) / len(curve),
-                       "last": curve[-1], "train_hours": (time.time() - t0) / 3600},
+                       "last": curve[-1], "train_hours": (time.time() - t0) / 3600, "moe": moe},
                       open(os.path.join(res_dir, f"{ds}_run.json"), "w"), indent=1)
             print(f"[train] {ds}: Avg {sum(curve) / len(curve):.2f} Last {curve[-1]:.2f}", flush=True)
             if a.no_dump:

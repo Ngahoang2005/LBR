@@ -97,7 +97,7 @@ def _train(args):
 
 
 RESUME_ATTRS = ["_network", "_old_network", "old_ae", "_class_means", "_class_covs", "_xp_means", "_xp_covs", "_cur_task",
-                "_known_classes", "_total_classes", "_xp_center", "_sdc_prev"]
+                "_known_classes", "_total_classes", "_xp_center", "_sdc_prev", "_task_bounds"]
 
 
 def _save_light(path, model, data_manager, cnn_curve, cnn_accy):

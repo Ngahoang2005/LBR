@@ -48,6 +48,13 @@ def widen_last_adapter(model, tuning_config, args):
                                             init_option=tuning_config.ffn_adapter_init_option,
                                             adapter_scalar=scalar,
                                             adapter_layernorm_option=tuning_config.ffn_adapter_layernorm_option)
+    if args.get("lbr_moe"):              # LBR-MoE: adapter khoi cuoi -> MoE (1 expert/task, router tren x')
+        from network.moe_adapter import MoEAdapter
+        model.blocks[-1].adaptmlp = MoEAdapter(dict(config=tuning_config, dropout=0.1, bottleneck=n,
+                                                    init_option=tuning_config.ffn_adapter_init_option,
+                                                    adapter_scalar=scalar,
+                                                    adapter_layernorm_option=tuning_config.ffn_adapter_layernorm_option),
+                                               d=768, temp=float(args.get("moe_temp", 1.0)))
     if args.get("train_mlp_last"):       # B6: mo fine-tune MLP cua khoi cuoi (fc1, fc2)
         for m in (model.blocks[-1].fc1, model.blocks[-1].fc2):
             for q in m.parameters():
