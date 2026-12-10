@@ -48,11 +48,16 @@ def find_assets():
     return None
 
 
-def write_config(ds, seed):
+VARIANTS = {"4b": {}, "caf": {"lbr_ca": "f"}, "raefix": {"rae_fix": True}}
+
+
+def write_config(ds, seed, variant="4b", dump=True):
     c = json.load(open(os.path.join(REPO, K.CONFIGS[ds])))
-    c.update(prefix=f"p1_{ds}_s{seed}", seed=[seed], torch_seed=seed, diag_dump=True, diag_dir=DUMP, keep_task_ckpt=True)
+    tag = "" if variant == "4b" else variant + "_"
+    c.update(prefix=f"p1_{tag}{ds}_s{seed}", seed=[seed], torch_seed=seed, diag_dump=dump, diag_dir=DUMP,
+             keep_task_ckpt=True, **VARIANTS[variant])
     os.makedirs(os.path.join(K.LBR_DIR, "exps", "phase1"), exist_ok=True)
-    rel = f"exps/phase1/p1_{ds}_s{seed}.json"
+    rel = f"exps/phase1/{c['prefix']}.json"
     json.dump(c, open(os.path.join(K.LBR_DIR, rel), "w"), indent=1)
     return rel, c
 
@@ -86,6 +91,9 @@ def main():
     ap.add_argument("--make-code", action="store_true")
     ap.add_argument("--budget-hours", type=float, default=11.0)
     ap.add_argument("--no-keep-dump", action="store_true")
+    ap.add_argument("--variant", default="4b", choices=["4b", "caf", "raefix"],
+                    help="4b = LBR tot nhat; caf = CA bang Gauss o f; raefix = RAE bo Sigmoid, khoi tao dong nhat")
+    ap.add_argument("--no-dump", action="store_true", help="khong diag_dump / khong chay offline (chi run day du)")
     a = ap.parse_args()
     if a.make_code:
         return make_code()
@@ -104,15 +112,17 @@ def main():
     K.sh("df -h /tmp /kaggle/working | cat; nvidia-smi --query-gpu=name,memory.total --format=csv")
     train, offl, status = {}, {}, {}
     for ds in a.datasets:
-        if os.path.exists(os.path.join(res_dir, f"{ds}_s{a.seed}.json")):
+        key = ("" if a.variant == "4b" else a.variant + "_") + f"{ds}_s{a.seed}"
+        if os.path.exists(os.path.join(res_dir, f"{key}_run.json")) and (a.no_dump or os.path.exists(
+                os.path.join(res_dir, f"{key}.json"))):
             status[ds] = "done (earlier)"
             continue
         K.get_data(ds, assets)
-        rel, c = write_config(ds, a.seed)
-        f = open(os.path.join(out_dir, f"{ds}_s{a.seed}_train.txt"), "a")
-        train[ds] = (subprocess.Popen([sys.executable, "main.py", "--config", rel], cwd=K.LBR_DIR, stdout=f,
+        rel, c = write_config(ds, a.seed, a.variant, not a.no_dump)
+        f = open(os.path.join(out_dir, f"{key}_train.txt"), "a")
+        train[key] = (subprocess.Popen([sys.executable, "main.py", "--config", rel], cwd=K.LBR_DIR, stdout=f,
                                       stderr=subprocess.STDOUT), c, time.time())
-        print(f"[train] {ds} seed {a.seed} started", flush=True)
+        print(f"[train] {key} started", flush=True)
     while train or offl:
         time.sleep(30)
         if time.time() > deadline:
@@ -126,20 +136,23 @@ def main():
                 continue
             del train[ds]
             if rc != 0:
-                status[ds] = f"TRAIN FAILED rc={rc}, xem p1_stdout/{ds}_s{a.seed}_train.txt"
+                status[ds] = f"TRAIN FAILED rc={rc}, xem p1_stdout/{ds}_train.txt"
                 print("[train]", ds, status[ds], flush=True)
                 continue
             init = 0 if c["init_cls"] == c["increment"] else c["init_cls"]
             log = (f"{K.LBR_DIR}/logs/{c['model_name']}/{c['dataset']}/{init}/{c['increment']}/"
                    f"{c['prefix']}_{a.seed}_{c['convnet_type']}.log")
             curve = K.parse_log(log)
-            json.dump({"dataset": ds, "seed": a.seed, "curve": curve, "avg": sum(curve) / len(curve),
+            json.dump({"run": ds, "variant": a.variant, "seed": a.seed, "curve": curve, "avg": sum(curve) / len(curve),
                        "last": curve[-1], "train_hours": (time.time() - t0) / 3600},
-                      open(os.path.join(res_dir, f"{ds}_s{a.seed}_run.json"), "w"), indent=1)
+                      open(os.path.join(res_dir, f"{ds}_run.json"), "w"), indent=1)
             print(f"[train] {ds}: Avg {sum(curve) / len(curve):.2f} Last {curve[-1]:.2f}", flush=True)
+            if a.no_dump:
+                status[ds] = "done"
+                continue
             dump = os.path.join(DUMP, c["prefix"])
-            f = open(os.path.join(res_dir, f"{ds}_s{a.seed}.txt"), "w")
-            cmd = [sys.executable, "diag_phase1_offline.py", dump, os.path.join(res_dir, f"{ds}_s{a.seed}.json")]
+            f = open(os.path.join(res_dir, f"{ds}.txt"), "w")
+            cmd = [sys.executable, "diag_phase1_offline.py", dump, os.path.join(res_dir, f"{ds}.json")]
             if not a.no_keep_dump:
                 cmd += ["--compress-to", os.path.join(WORK, "p1_dump", os.path.basename(dump))]
             offl[ds] = (subprocess.Popen(cmd, cwd=K.LBR_DIR,
@@ -149,7 +162,7 @@ def main():
             if rc is None:
                 continue
             del offl[ds]
-            status[ds] = "done" if rc == 0 else f"OFFLINE FAILED rc={rc}, xem p1_results/{ds}_s{a.seed}.txt"
+            status[ds] = "done" if rc == 0 else f"OFFLINE FAILED rc={rc}, xem p1_results/{ds}.txt"
             print(f"[offline] {ds}: {status[ds]} ({(time.time() - t0) / 60:.0f} phut)", flush=True)
             shutil.rmtree(dump, ignore_errors=True)
     trim_output()

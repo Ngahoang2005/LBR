@@ -218,3 +218,35 @@ def train_ca_push(vit, W0, MU, L, kap, a, gen, chunk=16384, match=None):
         sch.step()
     vit.train(was)
     return W.detach()
+
+
+def train_ca_gauss(W0, MU, L, kap, a, gen, chunk=16):
+    """Ablation lbr_ca = "f": nhu train_ca_push nhung f gia lay thang tu N(mu_f,c, Sigma_f,c) da luu (replay o f kieu
+    RSIAT/V2), cung SGD + cosine, kappa, batch, so epoch. MU: C x d; L: C x d x d (Cholesky cua Sigma_f)."""
+    C, d = MU.shape
+    B = int(a.get("samples", 256))
+    W = W0.clone().requires_grad_(True)
+    opt = torch.optim.SGD([W], lr=a["init_lr"], momentum=0.9, weight_decay=a["weight_decay"])
+    sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a["ca_epochs"])
+    Y_all = torch.arange(C, device=W.device).repeat_interleave(B)
+    for _ in range(a["ca_epochs"]):
+        with torch.no_grad():
+            Fx = torch.empty(C, B, d, device=W.device)
+            for i in range(0, C, chunk):
+                j = min(C, i + chunk)
+                Z = torch.randn(j - i, B, d, device=W.device, generator=gen)
+                Fx[i:j] = MU[i:j, None, :] + torch.einsum("cij,cnj->cni", L[i:j], Z)
+            if kap is not None:
+                Fx = Fx + (kap.to(Fx) - 1.0)[:, None, None] * Fx.mean(1, keepdim=True)
+            p = torch.randperm(C * B, device=W.device, generator=gen)
+            X = F.normalize(Fx.reshape(C * B, d)[p], dim=-1)
+            Y = Y_all[p]
+            del Fx
+        for i in range(C):
+            x, y = X[i * B:(i + 1) * B], Y[i * B:(i + 1) * B]
+            loss = F.cross_entropy(a["scale"] * F.linear(x, F.normalize(W, dim=-1)), y)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        sch.step()
+    return W.detach()

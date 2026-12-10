@@ -36,7 +36,7 @@ from tqdm import tqdm
 
 from models.base import BaseLearner
 from models.sts import adversarial_probes, sts_config, sts_update
-from models.lbr import (borrowed_shapes, head_from_xprime, kernel_ess, moment_match_maps, sdc_bandwidth,
+from models.lbr import (borrowed_shapes, head_from_xprime, kernel_ess, moment_match_maps, train_ca_gauss, sdc_bandwidth,
                         train_ca_push, xprime)
 from utils.inc_net import SimpleVitNet
 from utils.loss import AngularPenaltySMLoss
@@ -77,8 +77,8 @@ class Learner(BaseLearner):
         self.use_rae = bool(args.get("rae", True))
         self._class_covs = None
         lbr_ca = args.get("lbr_ca", "xprime")
-        if lbr_ca != "xprime":
-            raise NotImplementedError("chi ho tro lbr_ca = xprime (CA o tang x')")
+        if lbr_ca not in ("xprime", "f"):
+            raise NotImplementedError("lbr_ca = xprime (CA o tang x') hoac f (ablation: CA bang Gauss o f)")
         if "lbr_s" in args and "lbr_ca_s" not in args:
             args["lbr_ca_s"] = args["lbr_s"]
 
@@ -109,6 +109,10 @@ class Learner(BaseLearner):
 
         if self._cur_task == 1:
             self.old_ae = AutoencoderSigmoid(input_dims=768, code_dims=self.args["ae_code_dims"])
+            if self.args.get("rae_fix", False):    # ablation: bo Sigmoid cuoi, lop cuoi khoi tao 0 -> P = dong nhat luc dau
+                self.old_ae.decoder[-1] = nn.Identity()
+                nn.init.zeros_(self.old_ae.decoder[-2].weight)
+                nn.init.zeros_(self.old_ae.decoder[-2].bias)
             self.old_ae.to(self._device)
 
         self._total_classes = self._known_classes + data_manager.get_task_size(self._cur_task)
@@ -605,7 +609,15 @@ class Learner(BaseLearner):
         if self.args.get("diag_dump", False) and t > 0:
             self._diag_dump(net, W0, MU, L, kap, ca)
         with preserve_rng():
-            W = train_ca_push(net.convnet, W0, MU, L, kap, ca, gen, match=match)
+            if self.args.get("lbr_ca", "xprime") == "f":
+                covf = self._class_covs[:T].to(dev, torch.float64)
+                jit = 1e-4 * torch.diagonal(covf, dim1=-2, dim2=-1).mean(-1)[:, None, None]
+                Lf = torch.linalg.cholesky(covf + jit * torch.eye(covf.size(-1), dtype=covf.dtype, device=dev)).float()
+                MUf = torch.as_tensor(np.asarray(self._class_means[:T]), dtype=torch.float32).to(dev)
+                W = train_ca_gauss(W0, MUf, Lf, kap, ca, gen)
+                del covf, Lf
+            else:
+                W = train_ca_push(net.convnet, W0, MU, L, kap, ca, gen, match=match)
         del match
         del L
         fc.load_state_dict({k: w.to(sd[k].dtype) for k, w in zip(keys, torch.split(W, [sd[k].size(0) for k in keys]))})
