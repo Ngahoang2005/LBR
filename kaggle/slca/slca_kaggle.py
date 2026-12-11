@@ -241,6 +241,11 @@ def patch_slca(d):
     sub("main.py", "from evaluator import test\n",
         "from evaluator import test\nimport torch  # [kaggle patch] TF32\n"
         "torch.backends.cuda.matmul.allow_tf32 = True\ntorch.backends.cudnn.allow_tf32 = True\n")
+    # SLCA++ + LBR learner (x' replay), selected by model_name containing "slcalbr"
+    shutil.copy(os.path.join(HERE, "slca_lbr.py"), os.path.join(d, "models", "slca_lbr.py"))
+    sub("utils/factory.py", "    if 'slcapp' in name:\n",
+        "    if 'slcalbr' in name:  # [kaggle patch]\n        from models.slca_lbr import SLCALBR\n"
+        "        return SLCALBR(args)\n    if 'slcapp' in name:\n")
     for f in ("models/slca_pp.py", "models/slca.py"):
         sub(f, "num_workers = 8\n", "num_workers = int(__import__('os').environ.get('SLCA_WORKERS', 8))\n")
 
@@ -295,6 +300,8 @@ def summarize(res_dirs, out_md):
     for d in res_dirs:
         for f in glob.glob(f"{d}/*.json"):
             r = json.load(open(f))
+            if not isinstance(r, dict) or "curve" not in r:
+                continue
             rows[(r.get("version", "full"), r["dataset"], r["backbone"], r["seed"])] = r
     lines = ["| version | dataset | backbone | seeds | Last (ours) | Avg (ours) | Last (paper) | Avg (paper) | Joint |",
              "|---|---|---|---|---|---|---|---|---|"]
@@ -321,8 +328,12 @@ def main():
     ap.add_argument("--skip", nargs="*", default=[], help="--prepare: parts to leave out")
     ap.add_argument("--datasets", nargs="+", default=["cub", "cars"], choices=ORDER)
     ap.add_argument("--backbone", nargs="+", default=["in21k"], choices=["in21k", "mocov3"])
-    ap.add_argument("--version", nargs="+", default=["full"], choices=["full", "hybrid"],
-                    help="full = SLCA++ Full (configs/), hybrid = SLCA++ LoRA (official exps/slcapp)")
+    ap.add_argument("--version", nargs="+", default=["full"], choices=["full", "hybrid", "lbr"],
+                    help="full = SLCA++ Full (configs/), hybrid = SLCA++ LoRA (official exps/slcapp), "
+                         "lbr = SLCA++ Full + x' replay (slca_lbr.py)")
+    ap.add_argument("--set", nargs="*", default=[], help="config overrides key=value (value parsed as JSON)")
+    ap.add_argument("--tag", default="", help="suffix for result names, e.g. xp or xpdrift")
+    ap.add_argument("--make-code", action="store_true", help="copy this folder to /kaggle/working/slca_code")
     ap.add_argument("--seeds", nargs="+", type=int, default=[1993, 1996, 1997])
     ap.add_argument("--parallel", type=int, default=3, help="runs at once on the GPU")
     ap.add_argument("--budget-hours", type=float, default=11.3)
@@ -330,6 +341,10 @@ def main():
     a = ap.parse_args()
     if a.prepare:
         return prepare(f"{WORK}/slca_assets", set(a.skip))
+    if a.make_code:
+        shutil.copytree(HERE, f"{WORK}/slca_code", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        return print("[code] ->", f"{WORK}/slca_code", sorted(os.listdir(f"{WORK}/slca_code")))
 
     t0 = time.time()
     deadline = t0 + a.budget_hours * 3600
@@ -348,7 +363,7 @@ def main():
         os.makedirs(x, exist_ok=True)
     for f in glob.glob("/kaggle/input/**/results/*.json", recursive=True):  # resume: carry old results over
         try:
-            ok = "curve" in json.load(open(f)) and os.path.basename(f).startswith(("full_", "hybrid_"))
+            ok = "curve" in json.load(open(f)) and os.path.basename(f).startswith(("full", "hybrid", "lbr"))
         except Exception:
             ok = False
         if ok and not os.path.exists(f"{res_dir}/{os.path.basename(f)}"):
@@ -362,19 +377,27 @@ def main():
                 if not queue:
                     return
                 ver, bb, ds, seed = queue.pop(0)
-            tag = f"{ver}_{ds}_{bb}_s{seed}"
+            tag = f"{ver}{'-' + a.tag if a.tag else ''}_{ds}_{bb}_s{seed}"
             if os.path.exists(f"{res_dir}/{tag}.json"):
                 status[tag] = "done (earlier)"
                 continue
             if deadline - time.time() < 1800:
                 status[tag] = "not started (no time left)"
                 continue
-            if ver == "full":
+            if ver in ("full", "lbr"):
                 cfg = json.load(open(f"{slca_dir}/exps/kaggle/slcapp_full_{ds}_{bb}.json"))
+                if ver == "lbr":
+                    cfg["model_name"] = cfg["model_name"].replace("slcapp_", "slcalbr_") + (f"_{a.tag}" if a.tag else "")
             else:
                 name = {"imagenetr": "imgnetr"}.get(ds, ds)
                 cfg = json.load(open(f"{slca_dir}/exps/slcapp/slcapp_{name}_lora{'_mocov3' if bb == 'mocov3' else ''}.json"))
                 cfg["device"] = ["0"]
+            for kv in a.set:
+                k, v = kv.split("=", 1)
+                try:
+                    cfg[k] = json.loads(v)
+                except json.JSONDecodeError:
+                    cfg[k] = v
             cfg["seed"] = [seed]
             cfg["prefix"] = f"kaggle_s{seed}"
             cfg_path = f"{slca_dir}/exps/kaggle/run_{tag}.json"
@@ -389,9 +412,13 @@ def main():
                                     stdout=f, stderr=subprocess.STDOUT, env=env).returncode
             curve = parse_log(log)
             if rc == 0 and curve and len(curve) == 10:
-                json.dump({"version": ver, "dataset": ds, "backbone": bb, "seed": seed, "curve": curve,
+                diag = [l.split("[DIAG] ", 1)[1].strip() for l in open(log, errors="ignore") if "[DIAG] " in l]
+                json.dump({"version": ver + (f"-{a.tag}" if a.tag else ""), "dataset": ds, "backbone": bb,
+                           "seed": seed, "curve": curve, "diag": diag, "set": a.set,
                            "hours": (time.time() - t1) / 3600}, open(f"{res_dir}/{tag}.json", "w"))
                 status[tag] = f"done: Last {curve[-1]:.2f}, Avg {sum(curve) / len(curve):.2f}"
+                for l in diag:
+                    print(f"[diag] {tag}: {l}", flush=True)
                 if a.keep_ckpt:
                     for c in glob.glob(f"{slca_dir}/logs/{cfg['model_name']}_{cfg['model_postfix']}/kaggle_s{seed}_*.pth"):
                         shutil.move(c, f"{ck_dir}/{tag}_{os.path.basename(c)}")
