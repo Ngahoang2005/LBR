@@ -16,6 +16,7 @@ class MoEAdapter(nn.Module):
         self.rb = nn.ParameterList([nn.Parameter(torch.zeros(()))])
         self.temp = float(temp)
         self.route = None        # None hoac LongTensor (B,): route cung theo id expert (oracle task-id khi eval)
+        self.gate = None         # None hoac Tensor (B, E): gate co dinh theo mau (route mem khi eval)
         self.cache = False       # True: luu x'_CLS (dau vao, detach) cua lan forward gan nhat vao self.cls
         self.cls = None
 
@@ -53,6 +54,8 @@ class MoEAdapter(nn.Module):
         if self.route is not None:
             g = F.one_hot(self.route.to(x.device), self.n_experts).to(x.dtype)[:, None, :].expand(
                 x.shape[0], x.shape[1], -1)
+        elif self.gate is not None:
+            g = self.gate.to(x.device, x.dtype)[:, None, :].expand(x.shape[0], x.shape[1], -1)
         else:
             g = self.gates(x)
         out = 0

@@ -411,28 +411,91 @@ class Learner(BaseLearner):
     @torch.no_grad()
     def _moe_eval(self):
         """Chan doan MoE tren tap test: acc khi route bang router / bang task-id that (tran), ti le router chon dung
-        expert cua task, khoi luong gate cua lop cu tren expert moi nhat."""
+        expert cua task, khoi luong gate cua lop cu tren expert moi nhat. Them cac cach suy task-id luc eval (khong
+        train them), log moi cach: acc va ti le chon dung task.
+          lda   : LDA tren x' tu bo nho Gauss x' (cov gop + ridge), posterior task = logsumexp theo lop cua task
+          lda_c : acc cua chinh LDA x' (phan loai lop, tham khao)
+          2p_r  : 2 luot, luot 1 route bang router -> lop du doan -> task -> luot 2 route cung
+          2p_u  : nhu 2p_r nhung luot 1 dung gate deu 1/E
+          2p_l  : luot 1 = LDA x' (du doan lop) -> task (khac lda o cho argmax lop thay vi tong theo task)
+          self  : moi expert e cho logit; chon e co khoi luong softmax tren lop cua task e lon nhat
+          maxl  : chon (expert, lop) co logit lon nhat
+          mixl  : tron xac suat sum_e post_lda(e) softmax(logit_e)
+          mixu  : tron xac suat deu tren expert
+          gl    : route mem bang gate = post_lda (trong khong gian dac trung)"""
         net = self._network.module if hasattr(self._network, "module") else self._network
         net.eval()
         moe, T, t, dev = self._moe_mod, self._total_classes, self._cur_task, self._device
+        E = moe.n_experts
         tb = torch.tensor(self._task_bounds, device=dev)
+        cls_task = torch.bucketize(torch.arange(T, device=dev), tb, right=True)               # T
+        onehot_ct = F.one_hot(cls_task, E).float()                                             # T x E
+        # LDA tren x' (bo nho Gauss x' da bu drift)
+        MU = torch.as_tensor(np.asarray(self._xp_means[:T]), dtype=torch.float64).to(dev)
+        d = MU.size(1)
+        S = torch.zeros(d, d, dtype=torch.float64, device=dev)
+        for i in range(0, T, 32):
+            S += self._xp_covs[i:i + 32].to(dev, torch.float64).sum(0)
+        S /= T
+        S += float(self.args.get("moe_lda_ridge", 1.0)) * torch.diagonal(S).mean() * torch.eye(d, dtype=S.dtype, device=dev)
+        PM = torch.linalg.solve(S, MU.t())
+        bias = -0.5 * (MU * PM.t()).sum(1)
+        modes = ("lda", "2p_r", "2p_u", "2p_l", "self", "maxl", "mixl", "mixu", "gl")
+        c_acc = {k: 0 for k in modes}
+        c_tok = {k: 0 for k in modes}
+        lda_c = 0
         n = {"all": 0, "old": 0}
         acc, acc_or, acc_or_old, route_ok, g_true, g_new_old, old_n = 0, 0, 0, 0, 0.0, 0.0, 0
         spread = 0.0
+
+        def logit_with(route=None, gate=None):
+            moe.route, moe.gate = route, gate
+            out = net.fc(head_from_xprime(net.convnet, xp))["logits"][:, :T].float()
+            moe.route, moe.gate = None, None
+            return out
+
         with preserve_rng():
             for _, x, y in self.test_loader:
                 x, y = x.to(dev), y.to(dev)
+                B = y.numel()
                 task = torch.bucketize(y, tb, right=True)
                 xp = xprime(net.convnet, x)
                 g = moe.gates(xp[:, None])[:, 0]
-                p = net.fc(head_from_xprime(net.convnet, xp))["logits"][:, :T].argmax(1)
-                moe.route = task
-                p_or = net.fc(head_from_xprime(net.convnet, xp))["logits"][:, :T].argmax(1)
-                moe.route = None
+                l_r = logit_with()
+                p = l_r.argmax(1)
+                p_or = logit_with(route=task).argmax(1)
                 old = task < t
-                if moe.n_experts > 1:
-                    outs = torch.stack([E(xp[:, None], add_residual=False)[:, 0] for E in moe.experts])  # E x B x d
-                    spread += float((outs - outs.mean(0)).norm(dim=-1).mean() / outs.norm(dim=-1).mean().clamp_min(1e-12)) * y.numel()
+                if E > 1:
+                    outs = torch.stack([Ex(xp[:, None], add_residual=False)[:, 0] for Ex in moe.experts])  # E x B x d
+                    spread += float((outs - outs.mean(0)).norm(dim=-1).mean() / outs.norm(dim=-1).mean().clamp_min(1e-12)) * B
+                # ---- cac cach route moi ----
+                l_lda = (xp.double() @ PM + bias).float()                                       # B x T
+                post = torch.softmax(l_lda, 1) @ onehot_ct                                      # B x E
+                lda_c += int((l_lda.argmax(1) == y).sum())
+                L = torch.stack([logit_with(route=torch.full((B,), e, device=dev, dtype=torch.long))
+                                 for e in range(E)])                                            # E x B x T
+                P = torch.softmax(L, -1)
+                tsel, pred = {}, {}
+                tsel["lda"] = post.argmax(1)
+                tsel["2p_r"] = cls_task[p]
+                tsel["2p_u"] = cls_task[logit_with(gate=torch.full((B, E), 1.0 / E, device=dev)).argmax(1)]
+                tsel["2p_l"] = cls_task[l_lda.argmax(1)]
+                own = torch.einsum("ebt,te->eb", P, onehot_ct)                                  # E x B
+                tsel["self"] = own.argmax(0)
+                mx = L.max(-1).values                                                           # E x B
+                tsel["maxl"] = mx.argmax(0)
+                ar = torch.arange(B, device=dev)
+                for k in ("lda", "2p_r", "2p_u", "2p_l", "self", "maxl"):
+                    pred[k] = L[tsel[k], ar].argmax(1)
+                pred["mixl"] = torch.einsum("ebt,be->bt", P, post).argmax(1)
+                tsel["mixl"] = tsel["lda"]
+                pred["mixu"] = P.mean(0).argmax(1)
+                tsel["mixu"] = cls_task[pred["mixu"]]
+                pred["gl"] = logit_with(gate=post.float()).argmax(1)
+                tsel["gl"] = tsel["lda"]
+                for k in modes:
+                    c_acc[k] += int((pred[k] == y).sum())
+                    c_tok[k] += int((tsel[k] == task).sum())
                 acc += int((p == y).sum())
                 acc_or += int((p_or == y).sum())
                 acc_or_old += int((p_or == y)[old].sum())
@@ -440,12 +503,14 @@ class Learner(BaseLearner):
                 g_true += float(g.gather(1, task[:, None]).sum())
                 g_new_old += float(g[old, -1].sum())
                 old_n += int(old.sum())
-                n["all"] += y.numel()
+                n["all"] += B
         N = max(n["all"], 1)
         logging.info("[MOE] task %d: acc %.2f | oracle-route acc %.2f (lop cu %.2f) | router chon dung task %.2f%% | "
                      "gate tb tren expert dung %.3f | gate lop cu tren expert moi nhat %.3f | do khac expert %.3f", t, 100 * acc / N,
                      100 * acc_or / N, 100 * acc_or_old / max(old_n, 1), 100 * route_ok / N, g_true / N,
                      g_new_old / max(old_n, 1), spread / N)
+        logging.info("[MOE] task %d: ROUTE lda_c %.2f | %s", t, 100 * lda_c / N,
+                     " | ".join("%s %.2f (task %.1f%%)" % (k, 100 * c_acc[k] / N, 100 * c_tok[k] / N) for k in modes))
 
     def _inc_loss(self, features, features_old, proj=True):
         """beta * MSE(features, P(features_old)) + L_orth (gamma); P = RAE (old_ae) neu proj, khong thi dong nhat."""
