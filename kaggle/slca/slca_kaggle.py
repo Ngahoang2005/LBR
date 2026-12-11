@@ -32,6 +32,7 @@ TMP = "/tmp/slca"
 VIT_URL = ("https://storage.googleapis.com/vit_models/augreg/"
            "B_16-i21k-300ep-lr_0.001-aug_medium1-wd_0.1-do_0.0-sd_0.0.npz")
 MOCO_GDRIVE = "1bshDu4jEKztZZvwpTVXSAuCsDoXwCkfy"  # SLCA README, converted MoCo v3 ViT-B 300ep
+MOCO_FB = "https://dl.fbaipublicfiles.com/moco-v3/vit-b-300ep/vit-b-300ep.pth.tar"  # official, converted below
 CUB_URLS = ["https://data.caltech.edu/records/65de6-vp158/files/CUB_200_2011.tgz?download=1"]
 CARS_HF = "https://huggingface.co/datasets/tanganke/stanford_cars/resolve/main/data/{split}-0000{i}-of-00002.parquet"
 # ImageNet-R 24k/6k split used by LAMDA-PILOT (same archive as the RSIAT bundle)
@@ -43,13 +44,21 @@ INR_ONEDRIVE = ("https://entuedu-my.sharepoint.com/:u:/g/personal/n2207876b_e_nt
 DATA = {"cub": "cub_200", "cars": "cars196", "imagenetr": "imagenet-r"}
 ORDER = ["imagenetr", "cars", "cub", "cifar"]  # longest first
 
-# SLCA++ paper (2408.08295), Last-Acc / Inc-Acc, mean over 3 seeds
-PAPER = {
+# SLCA++ paper (2408.08295), Last-Acc / Inc-Acc, mean over 3 seeds; keys (version, dataset, backbone)
+PAPER_HYBRID = {
+    ("cub", "in21k"): (86.59, 91.63), ("cars", "in21k"): (73.97, 79.46),
+    ("imagenetr", "in21k"): (78.09, 82.95), ("cifar", "in21k"): (91.46, 94.20),
+    ("cub", "mocov3"): (75.48, 82.94), ("cars", "mocov3"): (69.71, 75.67),
+    ("imagenetr", "mocov3"): (69.01, 74.75), ("cifar", "mocov3"): (84.77, 89.53),
+}
+PAPER_FULL = {
     ("cub", "in21k"): (86.07, 91.52), ("cars", "in21k"): (72.20, 79.24),
     ("imagenetr", "in21k"): (79.78, 84.31), ("cifar", "in21k"): (91.69, 94.47),
     ("cub", "mocov3"): (74.35, 81.95), ("cars", "mocov3"): (68.04, 74.02),
     ("imagenetr", "mocov3"): (68.84, 73.77), ("cifar", "mocov3"): (85.12, 89.62),
 }
+PAPER = {**{("full",) + k: v for k, v in PAPER_FULL.items()},
+         **{("hybrid",) + k: v for k, v in PAPER_HYBRID.items()}}
 JOINT = {("cub", "in21k"): 88.00, ("cars", "in21k"): 80.31, ("imagenetr", "in21k"): 80.76,
          ("cifar", "in21k"): 93.22, ("cub", "mocov3"): 79.55, ("cars", "mocov3"): 74.52,
          ("imagenetr", "mocov3"): 72.80, ("cifar", "mocov3"): 89.11}
@@ -80,7 +89,13 @@ def prepare(out, skip):
             try:
                 sh(f"{sys.executable} -m gdown -q -O {m} https://drive.google.com/uc?id={MOCO_GDRIVE}")
             except subprocess.CalledProcessError:
-                print("[prepare] MoCo v3 weights could not be downloaded; only in21k runs will work")
+                print("[prepare] SLCA's MoCo v3 file failed, converting the official MoCo v3 checkpoint")
+                import torch
+                sh(f"wget -q -O {TMP}/moco.pth.tar {MOCO_FB}")
+                sd = torch.load(f"{TMP}/moco.pth.tar", map_location="cpu", weights_only=False)["state_dict"]
+                pre = "module.base_encoder."
+                sd = {k[len(pre):]: v for k, v in sd.items() if k.startswith(pre) and not k[len(pre):].startswith("head")}
+                torch.save({"model": sd}, m)
     if "cub" not in skip:
         _prep_cub(out)
     if "cars" not in skip:
@@ -222,6 +237,10 @@ def patch_slca(d):
         "        _old = '{}_{}.pth'.format(filename, self._cur_task - 1)\n"
         "        if _os.path.exists(_old):\n"
         "            _os.remove(_old)\n")
+    # TF32 matmuls (RTX Pro 6000): ~3x faster fp32 training, tiny numeric change
+    sub("main.py", "from evaluator import test\n",
+        "from evaluator import test\nimport torch  # [kaggle patch] TF32\n"
+        "torch.backends.cuda.matmul.allow_tf32 = True\ntorch.backends.cudnn.allow_tf32 = True\n")
     for f in ("models/slca_pp.py", "models/slca.py"):
         sub(f, "num_workers = 8\n", "num_workers = int(__import__('os').environ.get('SLCA_WORKERS', 8))\n")
 
@@ -276,21 +295,21 @@ def summarize(res_dirs, out_md):
     for d in res_dirs:
         for f in glob.glob(f"{d}/*.json"):
             r = json.load(open(f))
-            rows[(r["dataset"], r["backbone"], r["seed"])] = r
-    lines = ["| dataset | backbone | seeds | Last (ours) | Avg (ours) | Last (paper) | Avg (paper) | Joint |",
-             "|---|---|---|---|---|---|---|---|"]
+            rows[(r.get("version", "full"), r["dataset"], r["backbone"], r["seed"])] = r
+    lines = ["| version | dataset | backbone | seeds | Last (ours) | Avg (ours) | Last (paper) | Avg (paper) | Joint |",
+             "|---|---|---|---|---|---|---|---|---|"]
     import statistics as st
-    for ds, bb in sorted({(k[0], k[1]) for k in rows}):
-        rs = [rows[k] for k in sorted(rows) if k[0] == ds and k[1] == bb]
+    for ver, ds, bb in sorted({k[:3] for k in rows}):
+        rs = [rows[k] for k in sorted(rows) if k[:3] == (ver, ds, bb)]
         last = [r["curve"][-1] for r in rs]
         avg = [sum(r["curve"]) / len(r["curve"]) for r in rs]
         fmt = lambda v: f"{st.mean(v):.2f}" + (f" ± {st.stdev(v):.2f}" if len(v) > 1 else "")
-        p = PAPER.get((ds, bb), ("-", "-"))
-        lines.append(f"| {ds} | {bb} | {','.join(str(r['seed']) for r in rs)} | {fmt(last)} | {fmt(avg)} "
+        p = PAPER.get((ver, ds, bb), ("-", "-"))
+        lines.append(f"| {ver} | {ds} | {bb} | {','.join(str(r['seed']) for r in rs)} | {fmt(last)} | {fmt(avg)} "
                      f"| {p[0]} | {p[1]} | {JOINT.get((ds, bb), '-')} |")
     lines.append("")
     for k in sorted(rows):
-        lines.append(f"- {k[0]} {k[1]} seed {k[2]}: curve {rows[k]['curve']}  ({rows[k]['hours']:.2f} h)")
+        lines.append(f"- {k[0]} {k[1]} {k[2]} seed {k[3]}: curve {rows[k]['curve']}  ({rows[k]['hours']:.2f} h)")
     txt = "\n".join(lines)
     open(out_md, "w").write(txt + "\n")
     print("\n" + txt, flush=True)
@@ -299,9 +318,11 @@ def summarize(res_dirs, out_md):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prepare", action="store_true", help="build the offline bundle (CPU notebook, Internet on)")
-    ap.add_argument("--skip", nargs="*", default=["cifar"], help="--prepare: parts to leave out")
+    ap.add_argument("--skip", nargs="*", default=[], help="--prepare: parts to leave out")
     ap.add_argument("--datasets", nargs="+", default=["cub", "cars"], choices=ORDER)
-    ap.add_argument("--backbone", default="in21k", choices=["in21k", "mocov3"])
+    ap.add_argument("--backbone", nargs="+", default=["in21k"], choices=["in21k", "mocov3"])
+    ap.add_argument("--version", nargs="+", default=["full"], choices=["full", "hybrid"],
+                    help="full = SLCA++ Full (configs/), hybrid = SLCA++ LoRA (official exps/slcapp)")
     ap.add_argument("--seeds", nargs="+", type=int, default=[1993, 1996, 1997])
     ap.add_argument("--parallel", type=int, default=3, help="runs at once on the GPU")
     ap.add_argument("--budget-hours", type=float, default=11.3)
@@ -317,8 +338,9 @@ def main():
     os.makedirs(TMP, exist_ok=True)
     slca_dir = f"{TMP}/SLCA"
     setup(assets, slca_dir)
-    jobs = [(d, s) for d in sorted(a.datasets, key=ORDER.index) for s in a.seeds]
-    for d in dict.fromkeys(d for d, _ in jobs):
+    jobs = [(v, b, d, s) for v in a.version for b in a.backbone
+            for d in sorted(a.datasets, key=ORDER.index) for s in a.seeds]
+    for d in dict.fromkeys(j[2] for j in jobs):
         get_data(d, assets)
 
     res_dir, out_dir, ck_dir = f"{WORK}/results", f"{WORK}/stdout", f"{WORK}/ckpt"
@@ -335,15 +357,20 @@ def main():
             with lock:
                 if not queue:
                     return
-                ds, seed = queue.pop(0)
-            tag = f"{ds}_{a.backbone}_s{seed}"
+                ver, bb, ds, seed = queue.pop(0)
+            tag = f"{ver}_{ds}_{bb}_s{seed}"
             if os.path.exists(f"{res_dir}/{tag}.json"):
                 status[tag] = "done (earlier)"
                 continue
             if deadline - time.time() < 1800:
                 status[tag] = "not started (no time left)"
                 continue
-            cfg = json.load(open(f"{slca_dir}/exps/kaggle/slcapp_full_{ds}_{a.backbone}.json"))
+            if ver == "full":
+                cfg = json.load(open(f"{slca_dir}/exps/kaggle/slcapp_full_{ds}_{bb}.json"))
+            else:
+                name = {"imagenetr": "imgnetr"}.get(ds, ds)
+                cfg = json.load(open(f"{slca_dir}/exps/slcapp/slcapp_{name}_lora{'_mocov3' if bb == 'mocov3' else ''}.json"))
+                cfg["device"] = ["0"]
             cfg["seed"] = [seed]
             cfg["prefix"] = f"kaggle_s{seed}"
             cfg_path = f"{slca_dir}/exps/kaggle/run_{tag}.json"
@@ -358,7 +385,7 @@ def main():
                                     stdout=f, stderr=subprocess.STDOUT, env=env).returncode
             curve = parse_log(log)
             if rc == 0 and curve and len(curve) == 10:
-                json.dump({"dataset": ds, "backbone": a.backbone, "seed": seed, "curve": curve,
+                json.dump({"version": ver, "dataset": ds, "backbone": bb, "seed": seed, "curve": curve,
                            "hours": (time.time() - t1) / 3600}, open(f"{res_dir}/{tag}.json", "w"))
                 status[tag] = f"done: Last {curve[-1]:.2f}, Avg {sum(curve) / len(curve):.2f}"
                 if a.keep_ckpt:

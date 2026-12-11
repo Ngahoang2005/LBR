@@ -30,3 +30,5 @@ Add Input: output của notebook `slca-assets`. Khi chạy tiếp (resume), thê
 - Cars: `split_car.py` của repo dùng file `mat2txt.txt` không được công bố, nên không kiểm tra được thứ tự lớp/split. Ở đây dùng split chính thức, thư mục lớp đặt theo chỉ số lớp chính thức.
 - ImageNet-R: repo không công bố split. Ở đây dùng split 24k/6k của PILOT (giống RSIAT).
 - Paper không có IN-A.
+- TF32 được bật cho matmul để chạy nhanh hơn (sai khác số học rất nhỏ).
+- `--version full hybrid` chạy cả bản Full (configs/) và bản hybrid LoRA gốc (exps/slcapp/ của repo); `--backbone in21k mocov3`.
