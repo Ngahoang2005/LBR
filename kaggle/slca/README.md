@@ -1,0 +1,32 @@
+# SLCA++ Full gốc trên Kaggle
+
+Code gốc: https://github.com/GengDavid/SLCA, ghim ở commit `169d4e6` (torch 2.x của Kaggle + timm 0.5.4, đã thử chạy được).
+
+## SLCA++ Full là gì trong code
+Repo gốc chỉ có config SLCA++ *hybrid* (LoRA). Bản *Full* trong paper = cùng thuật toán SLCA++ (Slow Learner, loss SCE, CA có co đặc trưng `fc_scale_mu=0.02`), nhưng fine-tune toàn bộ 85.8M tham số, lr backbone 1e-4, lr head 0.01.
+Runner tạo bản Full như sau:
+- `convnet_type = vit-b-p16` (không LoRA);
+- `bcb_lrscale = 0.01` (0.01 × 0.01 = 1e-4);
+- thêm khoá `full_ft: true`, một patch nhỏ mở lại `requires_grad` cho toàn bộ backbone sau bước đóng băng hybrid;
+- các tham số còn lại (SCE a/b, weight decay, nhiệt độ logit-norm, số epoch) lấy nguyên từ config hybrid của từng dataset.
+
+Config nằm ở `configs/`. Weight Sup-21K là file augreg `B_16-i21k-300ep-...npz`, cùng file với gói RSIAT.
+
+## Notebook 1: `slca-assets` (CPU, bật Internet)
+1. Cell 1: `!git clone -q -b claude/project-thread-nq5zaa https://github.com/Ngahoang2005/LBR /tmp/LBR`
+2. Cell 2: `%run /tmp/LBR/kaggle/slca/slca_kaggle.py --prepare`
+3. Bấm Save Version (Save & Run All). Output `slca_assets/` khoảng 5–6 GB gồm code SLCA, wheel timm 0.5.4, weight ViT in21k, MoCo v3 (nếu tải được), CUB (split chính thức 5994/5794), Cars (8144/8041) và ImageNet-R (split 24k/6k của PILOT).
+
+## Notebook 2: GPU (RTX Pro 6000, tắt Internet)
+Add Input: output của notebook `slca-assets`. Khi chạy tiếp (resume), thêm cả output của lần chạy GPU trước.
+1. Cell 1: `import glob; A = glob.glob('/kaggle/input/**/slca_assets/READY', recursive=True)[0].rsplit('/', 1)[0]; print(A)`
+2. Cell 2: `!python {A}/scripts/slca_kaggle.py --datasets cub cars --seeds 1993 1996 1997 --parallel 3`
+   - ImageNet-R: `--datasets imagenetr`
+   - MoCo v3: thêm `--backbone mocov3`
+   - Giữ checkpoint cuối của mỗi run: thêm `--keep-ckpt`
+3. Save Version. Kết quả nằm ở `/kaggle/working/slca_results.md` (in ra cuối log), log từng run nằm trong `stdout/`.
+
+## Khác biệt có thể làm lệch số so với paper
+- Cars: `split_car.py` của repo dùng file `mat2txt.txt` không được công bố, nên không kiểm tra được thứ tự lớp/split. Ở đây dùng split chính thức, thư mục lớp đặt theo chỉ số lớp chính thức.
+- ImageNet-R: repo không công bố split. Ở đây dùng split 24k/6k của PILOT (giống RSIAT).
+- Paper không có IN-A.

@@ -1,0 +1,34 @@
+{
+    "prefix": "reproduce",
+    "memory_size": 0,
+    "memory_per_class": 0,
+    "fixed_memory": false,
+    "shuffle": true,
+    "init_cls": 10,
+    "increment": 10,
+    "device": [
+        "0"
+    ],
+    "seed": [
+        1993,
+        1996,
+        1997
+    ],
+    "bcb_lrscale": 0.01,
+    "full_ft": true,
+    "fc_scale_mu": 0.02,
+    "epochs": 90,
+    "ca_epochs": 5,
+    "milestones": [
+        60,
+        80
+    ],
+    "dataset": "cifar100_224",
+    "weight_decay": 0.0005,
+    "sce_a": 1.0,
+    "sce_b": 0.1,
+    "ca_with_logit_norm": 0.1,
+    "convnet_type": "vit-b-p16-mocov3",
+    "model_name": "slcapp_cifar_full_mocov3",
+    "model_postfix": "90e"
+}
