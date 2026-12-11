@@ -347,7 +347,11 @@ def main():
     for x in (res_dir, out_dir, ck_dir):
         os.makedirs(x, exist_ok=True)
     for f in glob.glob("/kaggle/input/**/results/*.json", recursive=True):  # resume: carry old results over
-        if not os.path.exists(f"{res_dir}/{os.path.basename(f)}"):
+        try:
+            ok = "curve" in json.load(open(f)) and os.path.basename(f).startswith(("full_", "hybrid_"))
+        except Exception:
+            ok = False
+        if ok and not os.path.exists(f"{res_dir}/{os.path.basename(f)}"):
             shutil.copy(f, res_dir)
     workers = max(4, min(16, (os.cpu_count() or 8) // max(1, a.parallel) - 2))
     lock, queue, status = threading.Lock(), list(jobs), {}
