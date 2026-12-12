@@ -9,6 +9,14 @@ Config keys (all optional):
               the task), applied to the stored statistics of old classes at that layer
   drift_alpha 1.0                       shrinkage of the map toward identity
   xp_scale    false                     also apply SLCA++'s feature down-scaling to pushed samples
+  --- v2 (SLCA++-LBR v2) ---
+  mlp_lr_mult   1.0     LR multiplier for the last-block MLP from task 1 on (v2: 0.1)
+  anchor_lambda 0.0     weight of the data-free anchor loss: x' samples of old classes pushed through
+                        the current vs the previous last-block MLP + final norm (relative MSE at f)
+  res_beta      0.0     add beta * per-class residual covariance of the drift map at x' (v2: 1.0)
+  res_k         64      current-task samples nearest to each transported class mean used for it
+  calib         false   replace SLCA++'s heuristic inference scales with per-old-task scales fitted
+                        on real current-task features + x' samples of old classes (balanced CE)
   diag_final  true                      after the last task: CA from several sources on the same
                                         final backbone, incl. oracle Gaussians fitted on real old
                                         train features; drift of stored means. Logged as [DIAG].
@@ -42,6 +50,14 @@ class SLCALBR(SLCApp):
         self._xm = None  # K x d float64 (x' means)
         self._xc = None  # K x d x d float32 (x' covs)
         self._dm = None
+        self.mlp_lr_mult = float(args.get("mlp_lr_mult", 1.0))
+        self.anchor_lambda = float(args.get("anchor_lambda", 0.0))
+        self.res_beta = float(args.get("res_beta", 0.0))
+        self.res_k = int(args.get("res_k", 64))
+        self.calib = bool(args.get("calib", False))
+        self._xc_nores = None
+        logging.info(f"[LBR v2] mlp_lr_mult={self.mlp_lr_mult} anchor_lambda={self.anchor_lambda} "
+                     f"res_beta={self.res_beta} res_k={self.res_k} calib={self.calib}")
         logging.info(f"[LBR] ca_source={self.ca_source} drift={self.drift} alpha={self.drift_alpha} "
                      f"xp_scale={self.xp_scale} diag_final={self.diag_final}")
 
@@ -83,6 +99,8 @@ class SLCALBR(SLCApp):
     def incremental_train(self, data_manager):
         self._dm = data_manager
         super().incremental_train(data_manager)
+        if self.calib and self._cur_task > 0:
+            self._calibrate(self._network.fc, self.task_sizes[0], log=True)
         if self.diag_final and self._cur_task == data_manager.nb_tasks - 1:
             try:
                 self._diag()
@@ -93,10 +111,76 @@ class SLCALBR(SLCApp):
         old = None
         if self._cur_task > 0 and self.drift != "none":
             old = self._extract_both(self._loader(self._known_classes, self._total_classes))
-        super()._stage1_training(train_loader, test_loader)
+        if self._cur_task > 0 and (self.mlp_lr_mult != 1.0 or self.anchor_lambda > 0):
+            self._stage1_v2(train_loader, test_loader)
+        else:
+            super()._stage1_training(train_loader, test_loader)
         if old is not None:
             new = self._extract_both(self._loader(self._known_classes, self._total_classes))
             self._transport(old, new)
+
+    def _stage1_v2(self, train_loader, test_loader):
+        """SLCA++ Full stage 1 with (a) slower last-block MLP, (b) data-free anchor loss on x' samples."""
+        net, cn = self._network, self._network.convnet
+        mlp_ids = {id(p) for p in cn.blocks[-1].mlp.parameters()}
+        mlp_p = [p for p in cn.parameters() if id(p) in mlp_ids]
+        rest_p = [p for p in cn.parameters() if id(p) not in mlp_ids]
+        fc_p = [p for p in net.fc.parameters() if p.requires_grad]
+        lr, wd = spp.lrate, spp.weight_decay
+        groups = [{"params": rest_p, "lr": lr * self.bcb_lrscale, "weight_decay": wd},
+                  {"params": mlp_p, "lr": lr * self.bcb_lrscale * self.mlp_lr_mult, "weight_decay": wd},
+                  {"params": fc_p, "lr": lr, "weight_decay": wd}]
+        opt = optim.SGD(groups, lr=lr, momentum=0.9, weight_decay=wd)
+        sch = optim.lr_scheduler.CosineAnnealingLR(
+            optimizer=opt, T_max=spp.epochs, eta_min=lr * self.bcb_lrscale * spp.lrate_decay ** len(spp.milestones))
+        pool = None
+        if self.anchor_lambda > 0 and self._xm is not None and self._known_classes > 0:
+            K, npc = self._known_classes, 256
+            with torch.no_grad():
+                pool = torch.cat([MultivariateNormal(self._xm[c].float().to(self._device),
+                                                     self._xc[c].float().to(self._device)).sample((npc,))
+                                  for c in range(K)])
+                old_head = copy.deepcopy(torch.nn.ModuleDict(
+                    {"norm2": cn.blocks[-1].norm2, "mlp": cn.blocks[-1].mlp, "norm": cn.norm})).eval()
+                for p in old_head.parameters():
+                    p.requires_grad = False
+        logging.info(f"[LBR v2] stage1: mlp lr x{self.mlp_lr_mult}, anchor pool "
+                     f"{0 if pool is None else pool.size(0)} samples, lambda {self.anchor_lambda}")
+
+        def g(h, x):
+            return cn.pre_logits(h["norm"](x + h["mlp"](h["norm2"](x))))
+
+        cur = {"norm2": cn.blocks[-1].norm2, "mlp": cn.blocks[-1].mlp, "norm": cn.norm}
+        for epoch in range(1, spp.epochs + 1):
+            net.train()
+            losses, anc = 0., 0.
+            for i, (_, inputs, targets) in enumerate(train_loader):
+                inputs, targets = inputs.to(self._device), targets.to(self._device)
+                logits = net(inputs, bcb_no_grad=self.fix_bcb)["logits"]
+                cur_t = torch.where(targets - self._known_classes >= 0, targets - self._known_classes, -100)
+                cur_l = logits[:, self._known_classes:]
+                ce = F.cross_entropy(cur_l, cur_t)
+                pred = torch.clamp(F.softmax(cur_l, dim=1), min=1e-7, max=1.0)
+                oh = torch.clamp(F.one_hot(cur_t, pred.size(1)).float(), min=1e-4, max=1.0)
+                loss = self.sce_a * ce + self.sce_b * (-(pred * torch.log(oh)).sum(1)).mean()
+                if pool is not None:
+                    xs = pool[torch.randint(0, pool.size(0), (inputs.size(0),), device=self._device)]
+                    with torch.no_grad():
+                        tgt = g(old_head, xs)
+                    la = ((g(cur, xs) - tgt) ** 2).sum(1).mean() / (tgt ** 2).sum(1).mean()
+                    loss = loss + self.anchor_lambda * la
+                    anc += la.item()
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                losses += loss.item()
+            sch.step()
+            n = len(train_loader)
+            msg = "Task {}, Epoch {}/{} => Loss {:.3f}, anchor {:.4f}".format(
+                self._cur_task, epoch, spp.epochs, losses / n, anc / n)
+            if epoch % 5 == 0:
+                msg += ", Test_accy {:.3f}".format(self._compute_accuracy(net, test_loader))
+            logging.info(msg)
 
     def _fit_map(self, X, Y):
         X, Y = X.double(), Y.double()
@@ -125,6 +209,21 @@ class SLCALBR(SLCApp):
                 mu = self._xm[:K]
                 self._xm[:K] = m2 + (mu - m) @ A
                 self._xc[:K] = (A.t() @ self._xc[:K].double() @ A).float()
+                self._xc_nores = self._xc[:K].clone()
+                if self.res_beta > 0:
+                    Xo = new[i].double()
+                    R = Xo - (m2 + (old[i].double() - m) @ A)  # residual of the map, per sample
+                    D = torch.cdist(self._xm[:K], Xo)  # transported class means vs new positions
+                    k = min(self.res_k, Xo.size(0))
+                    idx = D.topk(k, dim=1, largest=False).indices
+                    rr = []
+                    for c in range(K):
+                        r = R[idx[c]]
+                        Sc = (r.t() @ r) / k
+                        self._xc[c] = (self._xc[c].double() + self.res_beta * Sc).float()
+                        rr.append(torch.diagonal(Sc).sum() / torch.diagonal(self._xc_nores[c].double()).sum())
+                    logging.info(f"[LBR v2] task {self._cur_task} residual cov added: trace ratio "
+                                 f"{torch.stack(rr).mean().item():.4f}")
             res = ((new[i].double() - (m2 + (old[i].double() - m) @ A)) ** 2).sum(1).mean() / (
                 (new[i].double() - new[i].double().mean(0)) ** 2).sum(1).mean()
             logging.info(f"[LBR] task {self._cur_task} drift map at {name}: residual/var {res.item():.4f}")
@@ -140,11 +239,18 @@ class SLCALBR(SLCApp):
             xm, xc = torch.zeros(T, d, dtype=torch.float64), torch.zeros(T, d, d)
             xm[:self._known_classes], xc[:self._known_classes] = self._xm[:self._known_classes], self._xc[:self._known_classes]
             self._xm, self._xc = xm, xc
+        if self._xc_nores is not None:
+            xn = self._xc.clone()
+            xn[:self._xc_nores.size(0)] = self._xc_nores
+            self._xc_nores = xn
         _, X, Y = self._extract_both(self._loader(self._known_classes, T))
         for c in range(self._known_classes, T):
             v = X[Y == c].double()
             self._xm[c] = v.mean(0)
             self._xc[c] = (torch.cov(v.t()) + torch.eye(d, dtype=torch.float64) * 1e-4).float()
+            if self._xc_nores is not None:
+                self._xc_nores[c] = self._xc[c]
+        self._cur_real = (X, Y)  # x' of the current task's train images (for calibration)
         # stale copies (never transported) for the diagnostic
         K = self._known_classes
         new = dict(fm=torch.from_numpy(self._class_means[K:T]).double(), fc=self._class_covs[K:T].clone(),
@@ -217,6 +323,48 @@ class SLCALBR(SLCApp):
                 logging.info("CA Task {} => Loss {:.3f}, Test_accy {:.3f}".format(
                     self._cur_task, losses / crct_num, self._compute_accuracy(self._network, self.test_loader)))
 
+    def _calibrate(self, fc, task_size, stats=None, log=False, steps=300):
+        """Fit per-old-task input scales of fc (heads frozen): real x' of the current task and
+        x' samples of old classes, all pushed through the current last block; class-balanced CE."""
+        if fc.scales is None:
+            return
+        X, Y = self._cur_real
+        K, T = self._known_classes, self._total_classes
+        with torch.no_grad():
+            f_new = self._push(X.to(self._device)).float()
+            y_new = Y.to(self._device)
+            npc = max(16, min(256, int(f_new.size(0) / max(1, T - K))))
+            f_old = torch.cat([self._sample(c, npc, "xp", task_size, False, stats) for c in range(K)]).float()
+            y_old = torch.arange(K, device=self._device).repeat_interleave(npc)
+        Fs, Ys = torch.cat([f_old, f_new]), torch.cat([y_old, y_new])
+        cnt = torch.bincount(Ys, minlength=T).float().clamp(min=1)
+        w = (1.0 / cnt)[Ys]
+        n_old = len(fc.heads) - 1
+        init = torch.tensor([fc.scales[t].weight.item() for t in range(n_old)], device=self._device)
+        logs = torch.log(init).clone().requires_grad_(True)
+        opt = optim.Adam([logs], lr=0.02)
+        bounds = [0]
+        for ts in self.task_sizes:
+            bounds.append(bounds[-1] + ts)
+        with torch.no_grad():
+            raw = [fc.heads[t](Fs) for t in range(len(fc.heads))]  # heads are linear (+LN) in x
+        for _ in range(steps):
+            outs = []
+            for t in range(len(fc.heads)):
+                if t < n_old:  # scale multiplies the head input; heads are affine -> recompute
+                    outs.append(fc.heads[t](Fs * torch.exp(logs[t])))
+                else:
+                    outs.append(raw[t])
+            loss = (F.cross_entropy(torch.cat(outs, 1), Ys, reduction="none") * w).sum() / w.sum()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        for t in range(n_old):
+            fc.scales[t].weight.data.fill_(float(torch.exp(logs[t]).item()))
+        if log:
+            logging.info(f"[LBR v2] task {self._cur_task} calibrated scales: heuristic "
+                         f"{[round(v, 3) for v in init.tolist()]} -> {[round(fc.scales[t].weight.item(), 3) for t in range(n_old)]}")
+
     # ------------------------------------------------------------------ diagnostic after the last task
     @torch.no_grad()
     def _acc(self, fc, Ft, Yt):
@@ -269,6 +417,9 @@ class SLCALBR(SLCApp):
                 ("xp_comp", dict(source="xp", scale=False)),
                 ("xp_comp+scale", dict(source="xp", scale=True)),
             ]
+            if self.res_beta > 0 and self._xc_nores is not None:
+                variants += [("xp_comp_nores", dict(source="xp", scale=False,
+                                                     stats=(self._xm, self._xc_nores, "xp")))]
         variants += [
             ("OrG_f (oracle)", dict(source="f", scale=False, stats=(rf_m, rf_c, "f"))),
             ("OrG_xp (oracle x')", dict(source="xp", scale=False, stats=(rx_m, rx_c, "xp"))),
@@ -289,6 +440,9 @@ class SLCALBR(SLCApp):
                 s.weight.data.fill_(1.0)
             res.append((name, a))
             res.append((name + " [no inf. scale]", self._acc(fc, Fte, Yte)))
+            if fc.scales is not None and name.startswith("xp_comp") and hasattr(self, "_cur_real"):
+                self._calibrate(fc, ts, stats=kw.get("stats"))
+                res.append((name + " [calib scale]", self._acc(fc, Fte, Yte)))
             for s, w in zip(fc.scales or [], sc):
                 s.weight.data.fill_(w)
         fc.load_state_dict(base)
