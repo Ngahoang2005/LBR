@@ -17,6 +17,16 @@ Config keys (all optional):
   res_k         64      current-task samples nearest to each transported class mean used for it
   calib         false   replace SLCA++'s heuristic inference scales with per-old-task scales fitted
                         on real current-task features + x' samples of old classes (balanced CE)
+  --- v3 (head + inference-scale study) ---
+  heads_eval  true      at every task, also evaluate several classifier heads on the SAME backbone:
+                        CA modes xp (x' samples, no CA feature shrink) and xps (with SLCA++'s
+                        shrink, = xp_scale true), each with inference-scale rules heur (SLCA++),
+                        none, mu<v> (fixed sweep, diagnostic), dcal (drift-simulated calibration)
+                        and dcal0 (same fit without simulated drift). Curves logged as [HEADS].
+                        The CA of SLCA++ restarts from the pre-CA head every task (fc.recall in
+                        after_task), so these curves equal separate runs up to RNG.
+  heads_mu    [0.01, 0.03, 0.05]   fixed inference-scale strengths for the sweep
+  dcal_worlds 4         drift draws per class for dcal; dcal_npc 64 samples per draw
   diag_final  true                      after the last task: CA from several sources on the same
                                         final backbone, incl. oracle Gaussians fitted on real old
                                         train features; drift of stored means. Logged as [DIAG].
@@ -56,6 +66,12 @@ class SLCALBR(SLCApp):
         self.res_k = int(args.get("res_k", 64))
         self.calib = bool(args.get("calib", False))
         self._xc_nores = None
+        self.heads_eval = bool(args.get("heads_eval", True))
+        self.heads_mu = [float(v) for v in args.get("heads_mu", [0.01, 0.03, 0.05])]
+        self.dcal_worlds = int(args.get("dcal_worlds", 4))
+        self.dcal_npc = int(args.get("dcal_npc", 64))
+        self._rho = {}  # task -> leave-one-class-out drift-map error (per-std^2) at x'
+        self._curves = {}
         logging.info(f"[LBR v2] mlp_lr_mult={self.mlp_lr_mult} anchor_lambda={self.anchor_lambda} "
                      f"res_beta={self.res_beta} res_k={self.res_k} calib={self.calib}")
         logging.info(f"[LBR] ca_source={self.ca_source} drift={self.drift} alpha={self.drift_alpha} "
@@ -101,6 +117,12 @@ class SLCALBR(SLCApp):
         super().incremental_train(data_manager)
         if self.calib and self._cur_task > 0:
             self._calibrate(self._network.fc, self.task_sizes[0], log=True)
+        if self.heads_eval:
+            try:
+                self._heads_step(data_manager)
+            except Exception as e:  # never lose the run because of the extra heads
+                logging.info(f"[HEADS] failed: {e!r}")
+                self.heads_eval = False
         if self.diag_final and self._cur_task == data_manager.nb_tasks - 1:
             try:
                 self._diag()
@@ -206,6 +228,12 @@ class SLCALBR(SLCApp):
                 C = self._class_covs[:K].double()
                 self._class_covs[:K] = (A.t() @ C @ A).float()
             elif self._xm is not None:
+                try:
+                    self._rho[self._cur_task] = self._loco_err(old[1], new[1], old[2])
+                    logging.info(f"[HEADS] task {self._cur_task} drift-map LOCO error at x' (per-std^2): "
+                                 f"{self._rho[self._cur_task]:.4f}")
+                except Exception as e:
+                    logging.info(f"[HEADS] LOCO error failed: {e!r}")
                 mu = self._xm[:K]
                 self._xm[:K] = m2 + (mu - m) @ A
                 self._xc[:K] = (A.t() @ self._xc[:K].double() @ A).float()
@@ -364,6 +392,135 @@ class SLCALBR(SLCApp):
         if log:
             logging.info(f"[LBR v2] task {self._cur_task} calibrated scales: heuristic "
                          f"{[round(v, 3) for v in init.tolist()]} -> {[round(fc.scales[t].weight.item(), 3) for t in range(n_old)]}")
+
+    # ------------------------------------------------------------------ v3: heads + inference scales
+    def _loco_err(self, Xo, Xn, Y):
+        """Leave-one-class-out error of the drift map at x' on the current task: for each current
+        class, fit the map on the other classes' images, transport this class's old mean, compare
+        with its real new mean. Returns mean ||err||^2 / tr(Sigma_new) (squared per-std error)."""
+        errs = []
+        for c in torch.unique(Y).tolist():
+            msk = Y == c
+            if msk.sum() < 2 or (~msk).sum() < 2:
+                continue
+            m, m2, A = self._fit_map(Xo[~msk], Xn[~msk])
+            xo, xn = Xo[msk].double(), Xn[msk].double()
+            mu_hat = m2 + (xo.mean(0) - m) @ A
+            var = ((xn - xn.mean(0)) ** 2).sum(1).mean()
+            errs.append((((mu_hat - xn.mean(0)) ** 2).sum() / var).item())
+        return float(np.mean(errs)) if errs else 0.0
+
+    def _task_bounds(self):
+        b = [0]
+        for ts in self.task_sizes:
+            b.append(b[-1] + ts)
+        return b
+
+    def _gamma(self):
+        """Per-class accumulated drift-error variance (in units of the class covariance): a class
+        learned at task tau has been transported at tau+1..cur, each step adding rho_k."""
+        b, T = self._task_bounds(), self._total_classes
+        g = torch.zeros(T, dtype=torch.float64)
+        for tau in range(len(self.task_sizes)):
+            g[b[tau]:b[tau + 1]] = sum(self._rho.get(k, 0.0) for k in range(tau + 1, self._cur_task + 1))
+        return g
+
+    @torch.no_grad()
+    def _dcal_samples(self, gamma):
+        """Validation f-samples for every class: x' ~ N(mu_c + delta, Sigma_c), delta ~ N(0, gamma_c Sigma_c)
+        drawn once per 'world' (systematic error of the stored mean), pushed through the current block."""
+        T, d, W, n = self._total_classes, self.feature_dim, self.dcal_worlds, self.dcal_npc
+        Fs, Ys = [], []
+        for c in range(T):
+            cov = self._xc[c].double().to(self._device)
+            L, info = torch.linalg.cholesky_ex(cov)
+            if info.item() != 0:
+                L = torch.linalg.cholesky(cov + torch.eye(d, dtype=cov.dtype, device=cov.device) * 1e-3)
+            L = L.float()
+            mu = self._xm[c].float().to(self._device)
+            delta = (torch.randn(W, 1, d, device=self._device) @ L.t()) * float(gamma[c]) ** 0.5
+            x = (mu + delta + torch.randn(W, n, d, device=self._device) @ L.t()).reshape(W * n, d)
+            Fs.append(self._push(x).float())
+            Ys.append(torch.full((W * n,), c, device=self._device, dtype=torch.long))
+        return torch.cat(Fs), torch.cat(Ys)
+
+    def _fit_scales(self, fc, Fs, Ys, steps=200):
+        """Per-old-task inference scales s_t (logit_t = s_t W_t f + b_t, heads frozen) plus a shared
+        temperature, class-balanced CE on the validation samples. Returns a list of n_old floats."""
+        n_old = len(fc.heads) - 1
+        with torch.no_grad():
+            lin = [fc.heads[t][-1] for t in range(len(fc.heads))]
+            A = [Fs @ l.weight.t() for l in lin]
+            B = [l.bias for l in lin]
+        init = torch.tensor([fc.scales[t].weight.item() for t in range(n_old)], device=self._device)
+        logs = torch.log(init).clone().requires_grad_(True)
+        # a shared temperature absorbs over/under-confidence, so the per-task scales only fix the
+        # old-vs-new balance (argmax is unaffected by the temperature)
+        logtau = torch.zeros(1, device=self._device, requires_grad=True)
+        opt = optim.Adam([logs, logtau], lr=0.05)
+        for _ in range(steps):
+            s = torch.exp(logs.clamp(np.log(0.5), np.log(2.0)))
+            z = torch.cat([(s[t] * A[t] if t < n_old else A[t]) + B[t] for t in range(len(lin))], 1)
+            loss = F.cross_entropy(z * torch.exp(-logtau), Ys)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        return torch.exp(logs.detach().clamp(np.log(0.5), np.log(2.0))).tolist()
+
+    @torch.no_grad()
+    def _set_scales(self, fc, vals):
+        for s, v in zip(fc.scales, vals):
+            s.weight.data.fill_(float(v))
+
+    def _heads_step(self, data_manager):
+        """Evaluate CA modes x inference-scale rules on the current backbone (see docstring)."""
+        T, t = self._total_classes, self._cur_task
+        Fte, _, Yte = self._extract_both(self._loader(0, T, "test"))
+        fc = self._network.fc
+        res, info = {}, []
+        if t == 0 or fc.scales is None:
+            a = self._acc(fc, Fte, Yte)
+            names = [f"{m}/{r}" for m in ("xp", "xps")
+                     for r in ["heur", "none"] + [f"mu{v:g}" for v in self.heads_mu] + ["dcal", "dcal0"]]
+            res = {k: a for k in names}
+        else:
+            main_state = copy.deepcopy(fc.state_dict())
+            main_mode = "xps" if self.xp_scale else "xp"
+            gamma = self._gamma()
+            val = self._dcal_samples(gamma)
+            val0 = self._dcal_samples(torch.zeros_like(gamma))
+            n_old = len(fc.heads) - 1
+            for mode in ("xp", "xps"):
+                if mode == main_mode and self.ca_source == "xp" and not self.calib:
+                    fc.load_state_dict(main_state)
+                else:
+                    fc.load_state_dict(fc.old_state_dict)
+                    self._ca_loop(fc, self.task_sizes[0], source="xp", scale=(mode == "xps"))
+                    fc.update_scale()
+                heur = [s.weight.item() for s in fc.scales]
+                res[f"{mode}/heur"] = self._acc(fc, Fte, Yte)
+                self._set_scales(fc, [1.0] * len(fc.scales))
+                res[f"{mode}/none"] = self._acc(fc, Fte, Yte)
+                for v in self.heads_mu:
+                    self._set_scales(fc, [1 + v * (n_old - k) for k in range(n_old)] + [1.0])
+                    res[f"{mode}/mu{v:g}"] = self._acc(fc, Fte, Yte)
+                for name, (Fs, Ys) in (("dcal", val), ("dcal0", val0)):
+                    self._set_scales(fc, heur)
+                    sc = self._fit_scales(fc, Fs, Ys)
+                    self._set_scales(fc, sc + [1.0])
+                    res[f"{mode}/{name}"] = self._acc(fc, Fte, Yte)
+                    info.append(f"{mode}/{name} scales {[round(v, 3) for v in sc]}")
+            fc.load_state_dict(main_state)
+            b = self._task_bounds()
+            info.append("gamma per task " + str([round(gamma[b[k]].item(), 4) for k in range(t + 1)]))
+        for k, v in res.items():
+            self._curves.setdefault(k, []).append(round(v, 2))
+        logging.info(f"[HEADS] task {t}: " + " | ".join(f"{k} {v:.2f}" for k, v in res.items()))
+        for l in info:
+            logging.info(f"[HEADS] task {t} {l}")
+        if t == data_manager.nb_tasks - 1:
+            for k, v in self._curves.items():
+                logging.info(f"[HEADS] curve {k}: {v}")
 
     # ------------------------------------------------------------------ diagnostic after the last task
     @torch.no_grad()

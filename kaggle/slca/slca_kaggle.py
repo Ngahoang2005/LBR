@@ -295,6 +295,16 @@ def parse_log(path):
     return curve
 
 
+def parse_heads(path):
+    """[HEADS] curve <name>: [..] lines of slca_lbr.py (v3) -> {name: curve}."""
+    out = {}
+    for line in open(path, errors="ignore"):
+        m = re.search(r"\[HEADS\] curve (\S+): \[(.*)\]", line)
+        if m:
+            out[m.group(1)] = [float(x) for x in m.group(2).split(",")]
+    return out
+
+
 def summarize(res_dirs, out_md):
     rows = {}
     for d in res_dirs:
@@ -315,6 +325,20 @@ def summarize(res_dirs, out_md):
         lines.append(f"| {ver} | {ds} | {bb} | {','.join(str(r['seed']) for r in rs)} | {fmt(last)} | {fmt(avg)} "
                      f"| {p[0]} | {p[1]} | {JOINT.get((ds, bb), '-')} |")
     lines.append("")
+    hk = sorted({k[:3] for k in rows if rows[k].get("heads")})
+    if hk:  # v3: several heads on the same backbone
+        lines += ["Heads on the same backbone (Last / Avg, mean ± std over seeds):", "",
+                  "| version | dataset | backbone | head | Last | Avg |", "|---|---|---|---|---|---|"]
+        for ver, ds, bb in hk:
+            rs = [rows[k] for k in sorted(rows) if k[:3] == (ver, ds, bb) and rows[k].get("heads")]
+            for h in sorted(rs[0]["heads"]):
+                cs = [r["heads"][h] for r in rs if len(r["heads"].get(h, [])) == 10]
+                if not cs:
+                    continue
+                last = [c[-1] for c in cs]
+                avg = [sum(c) / len(c) for c in cs]
+                lines.append(f"| {ver} | {ds} | {bb} | {h} | {fmt(last)} | {fmt(avg)} |")
+        lines.append("")
     for k in sorted(rows):
         lines.append(f"- {k[0]} {k[1]} {k[2]} seed {k[3]}: curve {rows[k]['curve']}  ({rows[k]['hours']:.2f} h)")
     txt = "\n".join(lines)
@@ -414,7 +438,7 @@ def main():
             if rc == 0 and curve and len(curve) == 10:
                 diag = [l.split("[DIAG] ", 1)[1].strip() for l in open(log, errors="ignore") if "[DIAG] " in l]
                 json.dump({"version": ver + (f"-{a.tag}" if a.tag else ""), "dataset": ds, "backbone": bb,
-                           "seed": seed, "curve": curve, "diag": diag, "set": a.set,
+                           "seed": seed, "curve": curve, "diag": diag, "set": a.set, "heads": parse_heads(log),
                            "hours": (time.time() - t1) / 3600}, open(f"{res_dir}/{tag}.json", "w"))
                 status[tag] = f"done: Last {curve[-1]:.2f}, Avg {sum(curve) / len(curve):.2f}"
                 for l in diag:
