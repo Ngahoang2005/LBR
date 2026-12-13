@@ -40,3 +40,13 @@ Lệnh: `slca_kaggle.py --version lbr --tag v3 --set drift=procrustes mlp_lr_mul
   `xp/*` = CA không co (như v2b), `xps/*` = CA có co (như head báo cáo); đuôi `heur` = scale SLCA++, `none` = bỏ scale,
   `mu0.01/0.03/0.05` = quét cường độ scale cố định (chỉ để chẩn đoán), `dcal` = scale hiệu chỉnh bằng drift mô phỏng, `dcal0` = cùng cách khớp nhưng không mô phỏng drift.
 - `dcal`: sai số của phép bù drift ở x' được đo mỗi task bằng leave-one-class-out trên ảnh task hiện tại (ρ_t, đơn vị phương sai trong lớp). Lớp học ở task τ có sai số tích luỹ γ = Σ_{k>τ} ρ_k. Tạo mẫu kiểm định x' ~ N(μ_c + δ, Σ_c), δ ~ N(0, γ_c Σ_c), đẩy qua block cuối hiện tại, rồi khớp scale cho từng task cũ + một nhiệt độ chung bằng CE cân bằng lớp. Không dùng ảnh cũ, không dùng đặc trưng train thật của task mới (khác `calib` của v2).
+
+## LBR v4 (tag `v4`): lõi v1 + đo sai số drift tích luỹ thật cho scale suy luận
+Lệnh: `slca_kaggle.py --version lbr --tag v4 --set drift=procrustes`
+- Backbone = lõi v1 (x' + bù drift Procrustes): không MLP học chậm, không loss neo, không `res_beta`, không `calib`.
+- Head báo cáo (Last/Avg chính) = CA từ x' bù drift, scale suy luận SLCA++ (đúng như v1, `lbr-xpd`). Bảng `[HEADS]` vẫn có `xp/*` và `xps/*`.
+- Kiểu scale trong `[HEADS]`: `heur`, `none`, `mu0.01` (chẩn đoán), `dcal` (LOCO cũ, để so), và hai kiểu mới:
+  - `dacc`: như `dcal` nhưng γ của tuổi k (số lần lớp đã bị bù drift) là sai số tích luỹ ĐO THẬT, không phải tổng LOCO từng bước.
+  - `dsys`: thêm phần có hệ thống của sai số đo được: mean các lớp cùng task co về tâm task (κ), cả task lệch chung (goff), phần còn lại (gres), độ trải trong lớp tăng (η).
+- Cách đo (không dùng ảnh cũ): sau mỗi task lưu backbone (fp16, file tạm ~170 MB, xoá khi xong run). Đầu task t, ảnh của task t chưa được học bởi θ_0..θ_{t-1}, giống hệt lớp cũ, và chưa dùng để khớp phép bù 1..t-1. Với mỗi j, lấy x' dưới θ_j, cho qua các phép bù j+1..t-1 đã lưu, so với x' thật dưới θ_{t-1} → sai số theo tuổi k = t-1-j. Tuổi lớn hơn phần đã đo thì ngoại suy tuyến tính theo tuổi (log κ, log η cũng tuyến tính).
+- Dòng `[HEADS] task t measured drift error, age k` ghi số đo; `[DIAG] drift error x' task τ: TRUE ... | PRED ...` (sau task cuối) so sai số thật của lớp cũ (dùng ảnh train cũ, chỉ để chẩn đoán) với số dự đoán; `[DIAG] orcal` = scale khớp trên đặc trưng train thật của mọi lớp (oracle, cận trên của cách hiệu chỉnh scale).
