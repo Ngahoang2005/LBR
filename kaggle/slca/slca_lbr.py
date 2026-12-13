@@ -43,6 +43,13 @@ Config keys (all optional):
                         After the last task [DIAG] prints the TRUE g/kappa/goff/gres/eta of the old
                         classes (real old features, diagnostic only) next to the predicted ones, and
                         the accuracy of scales fitted on real train features (orcal, oracle).
+  --- v5 (ablation of the v1 core on ONE backbone) ---
+  abl         false     also evaluate, at every task and on the same backbone, the CA heads of the
+                        ablation: abl/f_stale (= SLCA++: Gaussians at f, never compensated, SLCA++
+                        feature shrink), abl/f_proc, abl/f_ridge (f + drift map), abl/xp_stale,
+                        abl/xp_proc (= v1 core), abl/xp_ridge; each with SLCA++ inference scale (heur)
+                        and without (none). Ridge statistics are kept in a separate copy transported
+                        by the ridge map (drift_alpha), so the main run is unchanged.
   dacc_snaps  12        max number of backbone snapshots kept (oldest dropped); stored as fp16 files
                         in a temp dir on local disk (~170 MB each), deleted after the last task
   diag_final  true                      after the last task: CA from several sources on the same
@@ -96,6 +103,8 @@ class SLCALBR(SLCApp):
         self.dacc_snaps = int(args.get("dacc_snaps", 12))
         self._snaps = {}  # j -> file with the convnet state dict after task j (fp16, local disk)
         self._snapdir = None
+        self.abl = bool(args.get("abl", False))
+        self._ridge = None  # stats transported by the ridge map (ablation): fm, fc, xm, xc
         self._xmaps = {}  # task -> (m, m2, A) drift map at x' fitted at that task
         self._prof = {}  # age -> measured drift-error stats (latest measurement)
         self._curves = {}
@@ -240,14 +249,15 @@ class SLCALBR(SLCApp):
                 msg += ", Test_accy {:.3f}".format(self._compute_accuracy(net, test_loader))
             logging.info(msg)
 
-    def _fit_map(self, X, Y):
+    def _fit_map(self, X, Y, method=None):
+        method = method or self.drift
         X, Y = X.double(), Y.double()
         m, m2 = X.mean(0), Y.mean(0)
         Xc, Yc = X - m, Y - m2
         d = X.size(1)
         lam = self.drift_alpha * (Xc ** 2).sum() / d
         I = torch.eye(d, dtype=X.dtype)
-        if self.drift == "procrustes":
+        if method == "procrustes":
             U, _, Vh = torch.linalg.svd(Xc.t() @ Yc + lam * I)
             A = U @ Vh
         else:
@@ -256,6 +266,12 @@ class SLCALBR(SLCApp):
 
     def _transport(self, old, new):
         K = self._known_classes
+        if self.abl and self._ridge is not None:
+            R = self._ridge
+            for i, mk, ck in ((0, "fm", "fc"), (1, "xm", "xc")):
+                m, m2, A = self._fit_map(old[i], new[i], method="ridge")
+                R[mk][:K] = m2 + (R[mk][:K] - m) @ A
+                R[ck][:K] = (A.t() @ R[ck][:K].double() @ A).float()
         for name, i in (("f", 0), ("xp", 1)):
             m, m2, A = self._fit_map(old[i], new[i])
             if name == "f":
@@ -324,6 +340,10 @@ class SLCALBR(SLCApp):
             self._stale = new
         else:
             self._stale = {k: torch.cat([self._stale[k][:K], v]) for k, v in new.items()}
+        if self.abl:
+            new = {k: v.clone() for k, v in new.items()}
+            self._ridge = new if self._ridge is None else \
+                {k: torch.cat([self._ridge[k][:K], v]) for k, v in new.items()}
 
     # ------------------------------------------------------------------ classifier alignment
     def _sample(self, c, n, source, task_size, scale, stats=None):
@@ -334,7 +354,7 @@ class SLCALBR(SLCApp):
             mu, cov, at = self._xm[c], self._xc[c], "xp"
         else:
             mu, cov, at = torch.from_numpy(self._class_means[c]), self._class_covs[c], "f"
-        m = MultivariateNormal(mu.float().to(self._device), cov.float().to(self._device))
+        m = MultivariateNormal(mu.float().to(self._device), scale_tril=self._chol(cov))
         s = m.sample((n,))
         if at == "xp":
             s = self._push(s)
@@ -343,6 +363,22 @@ class SLCALBR(SLCApp):
             r = self.fc_scale_mu + 0.02 * (torch.rand(n, device=self._device) - 0.5)
             s = (1 / (1 + r * (self._cur_task - t_id))).unsqueeze(1) * s
         return s
+
+    def _chol(self, cov):
+        """Cholesky factor (float32, on device); same factor MultivariateNormal would use when cov is
+        PD, otherwise cov is symmetrised and jittered until it is (e.g. ridge-transported covariances)."""
+        c = cov.float().to(self._device)
+        L, info = torch.linalg.cholesky_ex(c)
+        if info.item() == 0:
+            return L
+        c = (c + c.t()) / 2
+        eye = torch.eye(c.size(0), device=c.device)
+        eps = 1e-6 * float(torch.diagonal(c).mean().clamp(min=1e-8))
+        while True:
+            L, info = torch.linalg.cholesky_ex(c + eps * eye)
+            if info.item() == 0:
+                return L
+            eps *= 10
 
     def _stage2_compact_classifier(self, task_size):
         """Same loop as SLCApp's CA; only the sampling source differs."""
@@ -625,6 +661,19 @@ class SLCALBR(SLCApp):
         for s, v in zip(fc.scales, vals):
             s.weight.data.fill_(float(v))
 
+    def _abl_variants(self):
+        """CA settings of the ablation heads (name -> _ca_loop kwargs). f heads use SLCA++'s feature
+        shrink (as SLCA++), x' heads do not (as the v1 core)."""
+        if not self.abl or self._ridge is None or self.drift == "none":
+            return {}
+        S, R = self._stale, self._ridge
+        return {"f_stale": dict(source="f", scale=True, stats=(S["fm"], S["fc"], "f")),
+                "f_proc": dict(source="f", scale=True),
+                "f_ridge": dict(source="f", scale=True, stats=(R["fm"], R["fc"], "f")),
+                "xp_stale": dict(source="xp", scale=False, stats=(S["xm"], S["xc"], "xp")),
+                "xp_proc": dict(source="xp", scale=False),
+                "xp_ridge": dict(source="xp", scale=False, stats=(R["xm"], R["xc"], "xp"))}
+
     def _dcal_rules(self):
         return ["dcal"] + (["dacc", "dsys"] if self.dacc and self.drift != "none" else [])
 
@@ -638,7 +687,7 @@ class SLCALBR(SLCApp):
             a = self._acc(fc, Fte, Yte)
             names = [f"{m}/{r}" for m in ("xp", "xps")
                      for r in ["heur", "none"] + [f"mu{v:g}" for v in self.heads_mu] + self._dcal_rules()]
-            res = {k: a for k in names}
+            res = {k: a for k in names + [f"abl/{v}/{r}" for v in self._abl_variants() for r in ("heur", "none")]}
         else:
             main_state = copy.deepcopy(fc.state_dict())
             main_mode = "xps" if self.xp_scale else "xp"
@@ -668,6 +717,14 @@ class SLCALBR(SLCApp):
                     self._set_scales(fc, sc + [1.0])
                     res[f"{mode}/{name}"] = self._acc(fc, Fte, Yte)
                     info.append(f"{mode}/{name} scales {[round(v, 3) for v in sc]}")
+            if self.abl:
+                for v, kw in self._abl_variants().items():
+                    fc.load_state_dict(fc.old_state_dict)
+                    self._ca_loop(fc, self.task_sizes[0], **kw)
+                    fc.update_scale()
+                    res[f"abl/{v}/heur"] = self._acc(fc, Fte, Yte)
+                    self._set_scales(fc, [1.0] * len(fc.scales))
+                    res[f"abl/{v}/none"] = self._acc(fc, Fte, Yte)
             fc.load_state_dict(main_state)
             b = self._task_bounds()
             info.append("gamma per task " + str([round(gamma[b[k]].item(), 4) for k in range(t + 1)]))
