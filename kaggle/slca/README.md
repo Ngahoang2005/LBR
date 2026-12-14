@@ -50,3 +50,14 @@ Lệnh: `slca_kaggle.py --version lbr --tag v4 --set drift=procrustes`
   - `dsys`: thêm phần có hệ thống của sai số đo được: mean các lớp cùng task co về tâm task (κ), cả task lệch chung (goff), phần còn lại (gres), độ trải trong lớp tăng (η).
 - Cách đo (không dùng ảnh cũ): sau mỗi task lưu backbone (fp16, file tạm ~170 MB, xoá khi xong run). Đầu task t, ảnh của task t chưa được học bởi θ_0..θ_{t-1}, giống hệt lớp cũ, và chưa dùng để khớp phép bù 1..t-1. Với mỗi j, lấy x' dưới θ_j, cho qua các phép bù j+1..t-1 đã lưu, so với x' thật dưới θ_{t-1} → sai số theo tuổi k = t-1-j. Tuổi lớn hơn phần đã đo thì ngoại suy tuyến tính theo tuổi (log κ, log η cũng tuyến tính).
 - Dòng `[HEADS] task t measured drift error, age k` ghi số đo; `[DIAG] drift error x' task τ: TRUE ... | PRED ...` (sau task cuối) so sai số thật của lớp cũ (dùng ảnh train cũ, chỉ để chẩn đoán) với số dự đoán; `[DIAG] orcal` = scale khớp trên đặc trưng train thật của mọi lớp (oracle, cận trên của cách hiệu chỉnh scale).
+
+## LBR v6 (tag v6): method x' + ridge, no inference scale, extra ablations
+
+```
+%run slca_kaggle.py --version lbr --tag v6 --set drift=ridge inf_scale=none abl=true abl_alphas=[0.1,10] abl_sdc=true dacc=false --datasets cub cifar --backbone in21k
+```
+
+- Reported head: Gaussians at x', drift compensated by the ridge map (`drift_alpha` 1.0), inference scales set to 1.
+- `abl/*` heads on the same backbone: stale / Procrustes / ridge at f and x' (as v5, each in its own copy),
+  SDC (Yu et al. 2020) at f and x', and ridge at x' with `drift_alpha` 0.1 and 10.
+- `[COST]` log lines: time to fit the drift maps and transport the statistics per task.

@@ -50,6 +50,19 @@ Config keys (all optional):
                         abl/xp_proc (= v1 core), abl/xp_ridge; each with SLCA++ inference scale (heur)
                         and without (none). Ridge statistics are kept in a separate copy transported
                         by the ridge map (drift_alpha), so the main run is unchanged.
+  --- v6 (method = x' + ridge, no inference scale; extra ablation heads) ---
+  inf_scale   "heur"    inference scale of the REPORTED head: "heur" (SLCA++) or "none" (all scales 1).
+                        The [HEADS] xp/heur and xp/none curves are still both logged.
+  abl_alphas  []        extra ablation heads abl/xp_ridge_a<alpha>: x' stats in their own copy,
+                        transported by the ridge map with that drift_alpha (sensitivity of alpha)
+  abl_sdc     false     extra ablation heads abl/f_sdc and abl/xp_sdc: Semantic Drift Compensation
+                        (Yu et al., CVPR 2020) at f / x': each class mean is moved by the kernel-weighted
+                        mean displacement of the current task's images (Gaussian kernel on the distance to
+                        the class mean, bandwidth^2 = mean of the sdc_k smallest squared distances);
+                        covariances are not changed (as in SDC)
+  sdc_k       32
+  In v6 the abl/*_proc and abl/*_ridge heads always use their own copies (procrustes and ridge with
+  drift_alpha), whatever the main drift is, so their names keep the v5 meaning.
   dacc_snaps  12        max number of backbone snapshots kept (oldest dropped); stored as fp16 files
                         in a temp dir on local disk (~170 MB each), deleted after the last task
   diag_final  true                      after the last task: CA from several sources on the same
@@ -61,6 +74,7 @@ import copy
 import logging
 import os
 import shutil
+import time
 import tempfile
 
 import numpy as np
@@ -104,14 +118,20 @@ class SLCALBR(SLCApp):
         self._snaps = {}  # j -> file with the convnet state dict after task j (fp16, local disk)
         self._snapdir = None
         self.abl = bool(args.get("abl", False))
-        self._ridge = None  # stats transported by the ridge map (ablation): fm, fc, xm, xc
+        self.inf_scale = args.get("inf_scale", "heur")
+        assert self.inf_scale in ("heur", "none")
+        self.abl_alphas = [float(v) for v in args.get("abl_alphas", [])]
+        self.abl_sdc = bool(args.get("abl_sdc", False))
+        self.sdc_k = int(args.get("sdc_k", 32))
+        self._alts = None  # ablation copies: name -> dict(fm, fc, xm, xc) (missing keys: not kept)
         self._xmaps = {}  # task -> (m, m2, A) drift map at x' fitted at that task
         self._prof = {}  # age -> measured drift-error stats (latest measurement)
         self._curves = {}
         logging.info(f"[LBR v2] mlp_lr_mult={self.mlp_lr_mult} anchor_lambda={self.anchor_lambda} "
                      f"res_beta={self.res_beta} res_k={self.res_k} calib={self.calib}")
         logging.info(f"[LBR] ca_source={self.ca_source} drift={self.drift} alpha={self.drift_alpha} "
-                     f"xp_scale={self.xp_scale} diag_final={self.diag_final}")
+                     f"xp_scale={self.xp_scale} diag_final={self.diag_final} inf_scale={self.inf_scale} "
+                     f"abl={self.abl} abl_alphas={self.abl_alphas} abl_sdc={self.abl_sdc}")
 
     # ------------------------------------------------------------------ features
     def _hook(self, mod, inp):
@@ -151,6 +171,8 @@ class SLCALBR(SLCApp):
     def incremental_train(self, data_manager):
         self._dm = data_manager
         super().incremental_train(data_manager)
+        if self.inf_scale == "none" and self._network.fc.scales is not None:
+            self._set_scales(self._network.fc, [1.0] * len(self._network.fc.scales))
         if self.calib and self._cur_task > 0:
             self._calibrate(self._network.fc, self.task_sizes[0], log=True)
         if self.heads_eval:
@@ -249,13 +271,14 @@ class SLCALBR(SLCApp):
                 msg += ", Test_accy {:.3f}".format(self._compute_accuracy(net, test_loader))
             logging.info(msg)
 
-    def _fit_map(self, X, Y, method=None):
+    def _fit_map(self, X, Y, method=None, alpha=None):
         method = method or self.drift
+        alpha = self.drift_alpha if alpha is None else alpha
         X, Y = X.double(), Y.double()
         m, m2 = X.mean(0), Y.mean(0)
         Xc, Yc = X - m, Y - m2
         d = X.size(1)
-        lam = self.drift_alpha * (Xc ** 2).sum() / d
+        lam = alpha * (Xc ** 2).sum() / d
         I = torch.eye(d, dtype=X.dtype)
         if method == "procrustes":
             U, _, Vh = torch.linalg.svd(Xc.t() @ Yc + lam * I)
@@ -266,12 +289,21 @@ class SLCALBR(SLCApp):
 
     def _transport(self, old, new):
         K = self._known_classes
-        if self.abl and self._ridge is not None:
-            R = self._ridge
-            for i, mk, ck in ((0, "fm", "fc"), (1, "xm", "xc")):
-                m, m2, A = self._fit_map(old[i], new[i], method="ridge")
-                R[mk][:K] = m2 + (R[mk][:K] - m) @ A
-                R[ck][:K] = (A.t() @ R[ck][:K].double() @ A).float()
+        if self.abl and self._alts is not None:
+            t0 = time.time()
+            for name, R in self._alts.items():
+                method, alpha = self._alt_spec(name)
+                for i, mk, ck in ((0, "fm", "fc"), (1, "xm", "xc")):
+                    if mk not in R:
+                        continue
+                    if method == "sdc":
+                        R[mk][:K] = R[mk][:K] + self._sdc_shift(R[mk][:K], old[i], new[i])
+                        continue
+                    m, m2, A = self._fit_map(old[i], new[i], method=method, alpha=alpha)
+                    R[mk][:K] = m2 + (R[mk][:K] - m) @ A
+                    R[ck][:K] = (A.t() @ R[ck][:K].double() @ A).float()
+            logging.info(f"[COST] task {self._cur_task} ablation copies transported in {time.time() - t0:.1f}s")
+        t0 = time.time()
         for name, i in (("f", 0), ("xp", 1)):
             m, m2, A = self._fit_map(old[i], new[i])
             if name == "f":
@@ -308,6 +340,26 @@ class SLCALBR(SLCApp):
             res = ((new[i].double() - (m2 + (old[i].double() - m) @ A)) ** 2).sum(1).mean() / (
                 (new[i].double() - new[i].double().mean(0)) ** 2).sum(1).mean()
             logging.info(f"[LBR] task {self._cur_task} drift map at {name}: residual/var {res.item():.4f}")
+        logging.info(f"[COST] task {self._cur_task} drift maps fitted and stats transported (f and x') "
+                     f"in {time.time() - t0:.1f}s")
+
+    def _alt_spec(self, name):
+        if name == "sdc":
+            return "sdc", None
+        if name == "proc":
+            return "procrustes", self.drift_alpha
+        if name == "ridge":
+            return "ridge", self.drift_alpha
+        return "ridge", float(name[len("ridge_a"):])
+
+    def _sdc_shift(self, mu, Xo, Xn):
+        """SDC: per-class drift = Gaussian-kernel weighted mean displacement of current-task samples."""
+        Xo, Xn, mu = Xo.double(), Xn.double(), mu.double()
+        d2 = torch.cdist(mu, Xo) ** 2  # K x N
+        k = min(self.sdc_k, Xo.size(0))
+        bw = d2.topk(k, dim=1, largest=False).values.mean(1, keepdim=True).clamp(min=1e-12)
+        w = torch.exp(-(d2 - d2.min(1, keepdim=True).values) / (2 * bw))  # shift for stability
+        return (w @ (Xn - Xo)) / w.sum(1, keepdim=True)
 
     def _compute_class_mean(self, data_manager, check_diff=False, oracle=False):
         super()._compute_class_mean(data_manager, check_diff=check_diff, oracle=oracle)
@@ -340,10 +392,16 @@ class SLCALBR(SLCApp):
             self._stale = new
         else:
             self._stale = {k: torch.cat([self._stale[k][:K], v]) for k, v in new.items()}
-        if self.abl:
-            new = {k: v.clone() for k, v in new.items()}
-            self._ridge = new if self._ridge is None else \
-                {k: torch.cat([self._ridge[k][:K], v]) for k, v in new.items()}
+        if self.abl and self.drift != "none":
+            names = ["proc", "ridge"] + [f"ridge_a{a:g}" for a in self.abl_alphas] + (["sdc"] if self.abl_sdc else [])
+            keep = {"proc": ("fm", "fc", "xm", "xc"), "ridge": ("fm", "fc", "xm", "xc"), "sdc": ("fm", "xm")}
+            if self._alts is None:
+                self._alts = {n: {} for n in names}
+            for n in names:
+                for k in keep.get(n, ("xm", "xc")):
+                    v = new[k].clone()
+                    old_v = self._alts[n].get(k)
+                    self._alts[n][k] = v if old_v is None else torch.cat([old_v[:K], v])
 
     # ------------------------------------------------------------------ classifier alignment
     def _sample(self, c, n, source, task_size, scale, stats=None):
@@ -664,15 +722,17 @@ class SLCALBR(SLCApp):
     def _abl_variants(self):
         """CA settings of the ablation heads (name -> _ca_loop kwargs). f heads use SLCA++'s feature
         shrink (as SLCA++), x' heads do not (as the v1 core)."""
-        if not self.abl or self._ridge is None or self.drift == "none":
+        if not self.abl or self._alts is None or self.drift == "none":
             return {}
-        S, R = self._stale, self._ridge
-        return {"f_stale": dict(source="f", scale=True, stats=(S["fm"], S["fc"], "f")),
-                "f_proc": dict(source="f", scale=True),
-                "f_ridge": dict(source="f", scale=True, stats=(R["fm"], R["fc"], "f")),
-                "xp_stale": dict(source="xp", scale=False, stats=(S["xm"], S["xc"], "xp")),
-                "xp_proc": dict(source="xp", scale=False),
-                "xp_ridge": dict(source="xp", scale=False, stats=(R["xm"], R["xc"], "xp"))}
+        S, A = self._stale, self._alts
+        out = {"f_stale": dict(source="f", scale=True, stats=(S["fm"], S["fc"], "f")),
+               "xp_stale": dict(source="xp", scale=False, stats=(S["xm"], S["xc"], "xp"))}
+        for n, R in A.items():
+            tag = "_" + n
+            if "fm" in R:
+                out["f" + tag] = dict(source="f", scale=True, stats=(R["fm"], R.get("fc", S["fc"]), "f"))
+            out["xp" + tag] = dict(source="xp", scale=False, stats=(R["xm"], R.get("xc", S["xc"]), "xp"))
+        return out
 
     def _dcal_rules(self):
         return ["dcal"] + (["dacc", "dsys"] if self.dacc and self.drift != "none" else [])
@@ -700,6 +760,7 @@ class SLCALBR(SLCApp):
             for mode in ("xp", "xps"):
                 if mode == main_mode and self.ca_source == "xp" and not self.calib:
                     fc.load_state_dict(main_state)
+                    fc.update_scale()  # reported head may have inf_scale none
                 else:
                     fc.load_state_dict(fc.old_state_dict)
                     self._ca_loop(fc, self.task_sizes[0], source="xp", scale=(mode == "xps"))
