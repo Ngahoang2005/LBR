@@ -61,3 +61,13 @@ Lệnh: `slca_kaggle.py --version lbr --tag v4 --set drift=procrustes`
 - `abl/*` heads on the same backbone: stale / Procrustes / ridge at f and x' (as v5, each in its own copy),
   SDC (Yu et al. 2020) at f and x', and ridge at x' with `drift_alpha` 0.1 and 10.
 - `[COST]` log lines: time to fit the drift maps and transport the statistics per task.
+
+## LBR v7 (tags v7, v7t20): SLDC as drift compensator on the same backbone; 20-task sequences
+
+```
+# 10 tasks, SLDC heads (alpha1 "lin" and alpha2 "wnl") at f and x' next to ridge and stale
+%run slca_kaggle.py --version lbr --tag v7 --set drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false --datasets cub cifar --backbone in21k
+# 20 tasks: CIFAR 5/5 classes, CUB / IN-R / Cars 10/10 (Cars: 19 x 10 + 6)
+%run slca_kaggle.py --version lbr --tag v7t20 --set init_cls=5 increment=5 drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false --datasets cifar --backbone in21k
+%run slca_kaggle.py --version lbr --tag v7t20 --set init_cls=10 increment=10 drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false --datasets cub imagenetr cars --backbone in21k
+```

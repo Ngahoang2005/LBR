@@ -332,7 +332,7 @@ def summarize(res_dirs, out_md):
         for ver, ds, bb in hk:
             rs = [rows[k] for k in sorted(rows) if k[:3] == (ver, ds, bb) and rows[k].get("heads")]
             for h in sorted(rs[0]["heads"]):
-                cs = [r["heads"][h] for r in rs if len(r["heads"].get(h, [])) == 10]
+                cs = [r["heads"][h] for r in rs if len(r["heads"].get(h, [])) == len(r["curve"])]
                 if not cs:
                     continue
                 last = [c[-1] for c in cs]

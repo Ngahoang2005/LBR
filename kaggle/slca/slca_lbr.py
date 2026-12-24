@@ -61,6 +61,20 @@ Config keys (all optional):
                         the class mean, bandwidth^2 = mean of the sdc_k smallest squared distances);
                         covariances are not changed (as in SDC)
   sdc_k       32
+  --- v7 (SLDC as drift compensator on the same backbone; longer task sequences) ---
+  abl_proc    true      keep the abl/*_proc heads (Procrustes copy)
+  abl_sldc    []        extra ablation heads with the drift compensators of SLDC (Rao et al., "Compensating
+                        Distribution Drifts in Class-incremental Learning of Pre-trained Vision Transformers",
+                        AAAI 2026, github.com/raoxuan98-hash/sldc), at f and at x', each in its own copy:
+                          "lin": alpha1-SLDC, ridge fit on L2-normalised features
+                                 W = (X^T X + g1 I)^-1 X^T Y, shrunk W <- (1-w) W + w I, w = exp(-n/(alpha_t d)),
+                                 mu <- mu W, Sigma <- W^T Sigma W + 1e-2 I (as the official code)
+                          "wnl": alpha2-SLDC, weak-nonlinear map T(x) = a0 x + a1 A x + a2 MLP(x) (softmax weights,
+                                 A init identity) on normalised features, trained 5000 steps (batch 32, Adam 1e-3,
+                                 cosine to 5e-4) with MSE + g2 (a0 + a1 - 1)^2; old Gaussians are re-estimated from
+                                 10 d samples pushed through T(x/|x|) |x| (+1e-3 I)
+                        No auxiliary data and no KD (both change what SLDC adds beyond the compensator).
+  sldc_gamma1 1e-4      sldc_alpha_t 1.0      sldc_gamma2 0.5      sldc_steps 5000
   In v6 the abl/*_proc and abl/*_ridge heads always use their own copies (procrustes and ridge with
   drift_alpha), whatever the main drift is, so their names keep the v5 meaning.
   dacc_snaps  12        max number of backbone snapshots kept (oldest dropped); stored as fp16 files
@@ -123,6 +137,14 @@ class SLCALBR(SLCApp):
         self.abl_alphas = [float(v) for v in args.get("abl_alphas", [])]
         self.abl_sdc = bool(args.get("abl_sdc", False))
         self.sdc_k = int(args.get("sdc_k", 32))
+        self.abl_proc = bool(args.get("abl_proc", True))
+        v = args.get("abl_sldc", [])
+        self.abl_sldc = [x for x in v.split(",") if x] if isinstance(v, str) else [str(x) for x in v]
+        assert all(v in ("lin", "wnl") for v in self.abl_sldc)
+        self.sldc_gamma1 = float(args.get("sldc_gamma1", 1e-4))
+        self.sldc_alpha_t = float(args.get("sldc_alpha_t", 1.0))
+        self.sldc_gamma2 = float(args.get("sldc_gamma2", 0.5))
+        self.sldc_steps = int(args.get("sldc_steps", 5000))
         self._alts = None  # ablation copies: name -> dict(fm, fc, xm, xc) (missing keys: not kept)
         self._xmaps = {}  # task -> (m, m2, A) drift map at x' fitted at that task
         self._prof = {}  # age -> measured drift-error stats (latest measurement)
@@ -299,6 +321,14 @@ class SLCALBR(SLCApp):
                     if method == "sdc":
                         R[mk][:K] = R[mk][:K] + self._sdc_shift(R[mk][:K], old[i], new[i])
                         continue
+                    if method == "sldc_lin":
+                        W = self._sldc_lin(old[i], new[i])
+                        R[mk][:K] = R[mk][:K] @ W
+                        R[ck][:K] = (W.t() @ R[ck][:K].double() @ W + 1e-2 * torch.eye(W.size(0), dtype=W.dtype)).float()
+                        continue
+                    if method == "sldc_wnl":
+                        R[mk][:K], R[ck][:K] = self._sldc_wnl(R[mk][:K], R[ck][:K], old[i], new[i])
+                        continue
                     m, m2, A = self._fit_map(old[i], new[i], method=method, alpha=alpha)
                     R[mk][:K] = m2 + (R[mk][:K] - m) @ A
                     R[ck][:K] = (A.t() @ R[ck][:K].double() @ A).float()
@@ -346,11 +376,71 @@ class SLCALBR(SLCApp):
     def _alt_spec(self, name):
         if name == "sdc":
             return "sdc", None
+        if name.startswith("sldc_"):
+            return name, None
         if name == "proc":
             return "procrustes", self.drift_alpha
         if name == "ridge":
             return "ridge", self.drift_alpha
         return "ridge", float(name[len("ridge_a"):])
+
+    def _sldc_lin(self, Xo, Xn):
+        """alpha1-SLDC map (row convention: f_new ~ f_old @ W), as in the official code."""
+        X, Y = F.normalize(Xo.double(), dim=1), F.normalize(Xn.double(), dim=1)
+        n, d = X.shape
+        W = torch.linalg.solve(X.t() @ X + self.sldc_gamma1 * torch.eye(d, dtype=X.dtype), X.t() @ Y)
+        w = float(np.exp(-n / (self.sldc_alpha_t * d)))
+        return (1 - w) * W + w * torch.eye(d, dtype=X.dtype)
+
+    def _sldc_wnl(self, mu, cov, Xo, Xn):
+        """alpha2-SLDC: fit the weak-nonlinear map on normalised features, re-estimate each old Gaussian
+        from 10 d samples pushed through it (norm kept). Returns (means float64, covs float32)."""
+        dev, d = self._device, Xo.size(1)
+        X = F.normalize(Xo.float(), dim=1).to(dev)
+        Y = F.normalize(Xn.float(), dim=1).to(dev)
+        g = torch.Generator(device="cpu").manual_seed(1234 + self._cur_task)
+
+        class Comp(torch.nn.Module):
+            def __init__(s):
+                super().__init__()
+                s.fc1 = torch.nn.Linear(d, d, bias=False)
+                torch.nn.init.eye_(s.fc1.weight)
+                s.fc2 = torch.nn.Sequential(torch.nn.Linear(d, d), torch.nn.ReLU(), torch.nn.Linear(d, d))
+                s.alphas = torch.nn.Parameter(torch.tensor([1.0, 0.0, 0.0]))
+
+            def forward(s, x):
+                a = F.softmax(s.alphas, dim=0)
+                return a[0] * x + a[1] * s.fc1(x) + a[2] * s.fc2(x)
+
+            def reg(s):
+                a = F.softmax(s.alphas, dim=0)
+                return (a[0] + a[1] - 1.0) ** 2
+
+        m = Comp().to(dev)
+        opt = optim.Adam(m.parameters(), lr=1e-3)
+        sch = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=self.sldc_steps, eta_min=5e-4)
+        for _ in range(self.sldc_steps):
+            idx = torch.randint(0, X.size(0), (32,), generator=g).to(dev)
+            loss = F.mse_loss(m(X[idx]), Y[idx]) + self.sldc_gamma2 * m.reg()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            sch.step()
+        m.eval()
+        K, n = mu.size(0), 10 * d
+        Z = torch.randn(n, d, generator=g).to(dev)
+        mu_n, cov_n = torch.empty_like(mu), torch.empty_like(cov)
+        eye = torch.eye(d, device=dev)
+        with torch.no_grad():
+            for c in range(K):
+                s = mu[c].float().to(dev) + Z @ self._chol(cov[c]).t()
+                s = m(F.normalize(s, dim=1)) * s.norm(dim=1, keepdim=True)
+                mu_n[c] = s.mean(0).double().cpu()
+                cov_n[c] = (torch.cov(s.t()) + 1e-3 * eye).float().cpu()
+        a = F.softmax(m.alphas, dim=0).tolist()
+        logging.info(f"[SLDC] task {self._cur_task} wnl map at d={d}: final mse {loss.item():.5f}, "
+                     f"weights {[round(v, 3) for v in a]}")
+        return mu_n, cov_n
 
     def _sdc_shift(self, mu, Xo, Xn):
         """SDC: per-class drift = Gaussian-kernel weighted mean displacement of current-task samples."""
@@ -393,8 +483,10 @@ class SLCALBR(SLCApp):
         else:
             self._stale = {k: torch.cat([self._stale[k][:K], v]) for k, v in new.items()}
         if self.abl and self.drift != "none":
-            names = ["proc", "ridge"] + [f"ridge_a{a:g}" for a in self.abl_alphas] + (["sdc"] if self.abl_sdc else [])
-            keep = {"proc": ("fm", "fc", "xm", "xc"), "ridge": ("fm", "fc", "xm", "xc"), "sdc": ("fm", "xm")}
+            names = (["proc"] if self.abl_proc else []) + ["ridge"] + [f"ridge_a{a:g}" for a in self.abl_alphas] + \
+                (["sdc"] if self.abl_sdc else []) + [f"sldc_{v}" for v in self.abl_sldc]
+            full = ("fm", "fc", "xm", "xc")
+            keep = {"proc": full, "ridge": full, "sdc": ("fm", "xm"), "sldc_lin": full, "sldc_wnl": full}
             if self._alts is None:
                 self._alts = {n: {} for n in names}
             for n in names:
