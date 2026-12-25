@@ -424,6 +424,9 @@ def main():
                     cfg[k] = json.loads(v)
                 except json.JSONDecodeError:
                     cfg[k] = v
+            if int(cfg.get("lora_rank", 0)) > 0 and "lora" not in cfg["convnet_type"]:  # LoRA backbone
+                cfg["convnet_type"] = cfg["convnet_type"].replace("vit-b-p16", "vit-b-p16-lora", 1)
+                cfg["full_ft"] = False
             cfg["seed"] = [seed]
             cfg["prefix"] = f"kaggle_s{seed}"
             cfg_path = f"{slca_dir}/exps/kaggle/run_{tag}.json"

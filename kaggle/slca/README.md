@@ -71,3 +71,21 @@ Lệnh: `slca_kaggle.py --version lbr --tag v4 --set drift=procrustes`
 %run slca_kaggle.py --version lbr --tag v7t20 --set init_cls=5 increment=5 drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false --datasets cifar --backbone in21k
 %run slca_kaggle.py --version lbr --tag v7t20 --set init_cls=10 increment=10 drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false --datasets cub imagenetr cars --backbone in21k
 ```
+
+## v8: SLDC backbone recipe (LoRA + feature distillation) and drift log
+
+- `lora_rank=4` in `--set` switches the backbone to the LoRA ViT of the same pretrained weights
+  (`convnet_type` gets `-lora`, `full_ft` off).
+- `bb_recipe=sldc` trains the backbone like SLDC's official code: LoRA parameters only, AdamW lr 1e-4
+  (head x10), wd 3e-5, cosine to lr/3, symmetric CE (0.5/0.5) on the current task's logits, feature KD
+  from the previous backbone (MSE of final features, weight `kd_gamma`=1.0, + norm MSE `kd_norm`=0.1),
+  epochs 5 (CIFAR) / 10 (IN-R) / 15 (CUB, Cars), override with `rc_epochs`.
+- `drift_log=true` logs, after every task, the per-std error |mu_hat - mu| / sqrt(tr Sigma) of the stored
+  means of all old classes vs their real means under the current backbone (real old data, measurement
+  only), for stale, main and every ablation copy, at f and x'. They appear as heads `drift/<name>`
+  (values x100; Last = after the final task).
+
+```
+# v8 LoRA + KD (SLDC recipe), 10 tasks
+--version lbr --tag v8lora --set lora_rank=4 bb_recipe=sldc drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false drift_log=true --datasets imagenetr cars cub cifar --backbone in21k --seeds 1993 1996 1997 --parallel 3
+```

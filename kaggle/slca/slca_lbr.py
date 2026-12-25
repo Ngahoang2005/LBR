@@ -149,6 +149,24 @@ class SLCALBR(SLCApp):
         self._xmaps = {}  # task -> (m, m2, A) drift map at x' fitted at that task
         self._prof = {}  # age -> measured drift-error stats (latest measurement)
         self._curves = {}
+        # backbone recipe: "slca" (SLCA++ stage 1, default) or "sldc" (SLDC's LoRA-only training with
+        # feature distillation: AdamW, symmetric CE a=b=0.5, KD = MSE of final features + norm loss)
+        self.bb_recipe = args.get("bb_recipe", "slca")
+        assert self.bb_recipe in ("slca", "sldc")
+        ds = str(args.get("dataset", ""))
+        self.rc_epochs = int(args.get("rc_epochs", 5 if "cifar" in ds else 10 if "imagenet" in ds else 15))
+        self.rc_lr = float(args.get("rc_lr", 1e-4))
+        self.rc_wd = float(args.get("rc_wd", 3e-5))
+        self.rc_head_scale = float(args.get("rc_head_scale", 10.0))
+        self.kd_gamma = float(args.get("kd_gamma", 1.0))
+        self.kd_norm = float(args.get("kd_norm", 0.1))
+        if self.bb_recipe == "sldc":
+            for n, p in self._network.convnet.named_parameters():
+                p.requires_grad = "lora" in n
+            logging.info(f"[LBR] backbone recipe sldc: epochs {self.rc_epochs}, lr {self.rc_lr}, wd {self.rc_wd}, "
+                         f"kd {self.kd_gamma}, kd_norm {self.kd_norm}, trainable "
+                         f"{sum(p.numel() for p in self._network.convnet.parameters() if p.requires_grad)}")
+        self.drift_log = bool(args.get("drift_log", False))
         logging.info(f"[LBR v2] mlp_lr_mult={self.mlp_lr_mult} anchor_lambda={self.anchor_lambda} "
                      f"res_beta={self.res_beta} res_k={self.res_k} calib={self.calib}")
         logging.info(f"[LBR] ca_source={self.ca_source} drift={self.drift} alpha={self.drift_alpha} "
@@ -224,11 +242,81 @@ class SLCALBR(SLCApp):
                     self.dacc = False
         if self._cur_task > 0 and (self.mlp_lr_mult != 1.0 or self.anchor_lambda > 0):
             self._stage1_v2(train_loader, test_loader)
+        elif self.bb_recipe == "sldc":
+            self._stage1_sldc(train_loader)
         else:
             super()._stage1_training(train_loader, test_loader)
         if old is not None:
             new = self._extract_both(self._loader(self._known_classes, self._total_classes))
             self._transport(old, new)
+
+    def _stage1_sldc(self, train_loader):
+        """SLDC's backbone training (Rao et al., AAAI 2026, official code): LoRA parameters only, AdamW,
+        cosine lr to lr/3, head lr x10, symmetric CE on the current task's logits, and from task 1 on
+        feature distillation from the previous backbone (MSE of final features + MSE of their norms)."""
+        net, cn, K = self._network, self._network.convnet, self._known_classes
+        prev = None
+        if self._cur_task > 0 and (self.kd_gamma > 0 or self.kd_norm > 0):
+            prev = copy.deepcopy(cn).eval()
+            for p in prev.parameters():
+                p.requires_grad = False
+        bb = [p for p in cn.parameters() if p.requires_grad]
+        fcp = [p for p in net.fc.parameters() if p.requires_grad]
+        opt = optim.AdamW([{"params": bb, "lr": self.rc_lr}, {"params": fcp, "lr": self.rc_lr * self.rc_head_scale}],
+                          lr=self.rc_lr, weight_decay=self.rc_wd)
+        sch = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=self.rc_epochs, eta_min=self.rc_lr / 3)
+        for ep in range(1, self.rc_epochs + 1):
+            net.train()
+            tot, tkd, n = 0.0, 0.0, 0
+            for _, x, y in train_loader:
+                x, y = x.to(self._device), y.to(self._device)
+                feats = cn(x)["features"]
+                logits = net.fc(feats)["logits"][:, K:]
+                yt = y - K
+                pred = F.softmax(logits, dim=1).clamp(min=1e-7, max=1.0)
+                oh = F.one_hot(yt, pred.size(1)).float().clamp(min=1e-4, max=1.0)
+                loss = 0.5 * -(oh * torch.log(pred)).sum(1).mean() + 0.5 * -(pred * torch.log(oh)).sum(1).mean()
+                if prev is not None:
+                    with torch.no_grad():
+                        pf = prev(x)["features"]
+                    kd = self.kd_gamma * ((pf - feats) ** 2).mean() + \
+                        self.kd_norm * F.mse_loss(feats.norm(dim=1), pf.norm(dim=1))
+                    loss = loss + kd
+                    tkd += kd.item()
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                tot += loss.item()
+                n += 1
+            sch.step()
+            logging.info(f"Task {self._cur_task}, Epoch {ep}/{self.rc_epochs} (sldc recipe) => "
+                         f"Loss {tot / max(n, 1):.3f}, KD {tkd / max(n, 1):.4f}")
+        del prev
+
+    @torch.no_grad()
+    def _drift_log(self):
+        """Per-std error of the stored means of all old classes vs their real means under the current
+        backbone (real old data, measurement only): mean over classes of |mu_hat - mu| / sqrt(tr Sigma)."""
+        K, out = self._known_classes, {}
+        stats = {"f_stale": self._stale["fm"], "xp_stale": self._stale["xm"]}
+        if self.drift != "none":
+            stats["f_main"] = torch.from_numpy(self._class_means).double()
+            stats["xp_main"] = self._xm
+        for n, R in (self._alts or {}).items():
+            if "fm" in R:
+                stats[f"f_{n}"] = R["fm"]
+            if "xm" in R:
+                stats[f"xp_{n}"] = R["xm"]
+        if K == 0:
+            return {k: 0.0 for k in stats}
+        Fo, Xo, Yo = self._extract_both(self._loader(0, K))
+        for src, Z in (("f", Fo), ("xp", Xo)):
+            mu = torch.stack([Z[Yo == c].double().mean(0) for c in range(K)])
+            sd = torch.stack([((Z[Yo == c].double() - mu[c]) ** 2).sum(1).mean().sqrt() for c in range(K)])
+            for k, m in stats.items():
+                if k.startswith(src + "_"):
+                    out[k] = float(((m[:K].double() - mu).norm(dim=1) / sd).mean())
+        return out
 
     def _stage1_v2(self, train_loader, test_loader):
         """SLCA++ Full stage 1 with (a) slower last-block MLP, (b) data-free anchor loss on x' samples."""
@@ -885,6 +973,15 @@ class SLCALBR(SLCApp):
                 for tau in range(t):
                     p = self._age_params(t - tau)
                     info.append(f"dsys task {tau} (age {t - tau}) " + ", ".join(f"{n} {v:.4f}" for n, v in p.items()))
+        if self.drift_log:
+            try:
+                dl = self._drift_log()
+                logging.info(f"[DRIFT] task {t} per-std error of stored means: " +
+                             " | ".join(f"{k} {v:.4f}" for k, v in dl.items()))
+                res.update({f"drift/{k}": v * 100 for k, v in dl.items()})  # x100 so 2 decimals keep 4
+            except Exception as e:
+                logging.info(f"[DRIFT] failed: {e!r}")
+                self.drift_log = False
         for k, v in res.items():
             self._curves.setdefault(k, []).append(round(v, 2))
         logging.info(f"[HEADS] task {t}: " + " | ".join(f"{k} {v:.2f}" for k, v in res.items()))
