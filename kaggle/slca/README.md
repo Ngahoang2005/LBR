@@ -89,3 +89,18 @@ Lệnh: `slca_kaggle.py --version lbr --tag v4 --set drift=procrustes`
 # v8 LoRA + KD (SLDC recipe), 10 tasks
 --version lbr --tag v8lora --set lora_rank=4 bb_recipe=sldc drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false drift_log=true --datasets imagenetr cars cub cifar --backbone in21k --seeds 1993 1996 1997 --parallel 3
 ```
+
+## Official SLDC code (beta_2 reproduction)
+
+`sldc_official/` is the official SLDC repository (github.com/raoxuan98-hash/sldc, commit 69884965), unchanged.
+`sldc_official_kaggle.py` runs it on the same bundle as `slca_kaggle.py` (same data folders, in21k / MoCo v3
+weights, seeds 1993/1996/1997, PyCIL class order). At run time it only switches auxiliary data off (paper
+Table 1 "beta_2-SLDC" rows have no auxiliary data; "+ADE" rows do), switches linear compensation (beta_1) on,
+sets the data-loader workers and makes the safetensors import optional. Each run gets its own copy of the code.
+
+```
+%run sldc_official_kaggle.py --datasets cars --backbone mocov3                      # Cars MoCo, 3 seeds
+%run sldc_official_kaggle.py --datasets imagenetr cars cub cifar --backbone in21k   # 4 datasets
+```
+Results: `sldc_results/*.json` (per-task curves of original / beta1_linear / beta2_weak_nonlinear) and
+`sldc-official` lines in the log.
