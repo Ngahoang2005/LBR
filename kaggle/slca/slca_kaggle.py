@@ -332,7 +332,7 @@ def summarize(res_dirs, out_md):
         for ver, ds, bb in hk:
             rs = [rows[k] for k in sorted(rows) if k[:3] == (ver, ds, bb) and rows[k].get("heads")]
             for h in sorted(rs[0]["heads"]):
-                cs = [r["heads"][h] for r in rs if len(r["heads"].get(h, [])) == 10]
+                cs = [r["heads"][h] for r in rs if len(r["heads"].get(h, [])) == len(r["curve"])]
                 if not cs:
                     continue
                 last = [c[-1] for c in cs]
@@ -372,6 +372,7 @@ def main():
 
     t0 = time.time()
     deadline = t0 + a.budget_hours * 3600
+    run_hours = []  # finished run times, so a run that cannot finish before the deadline is not started
     assets = find_assets()
     assert assets, "slca_assets not found: attach the output of the --prepare notebook as an input"
     os.makedirs(TMP, exist_ok=True)
@@ -405,8 +406,9 @@ def main():
             if os.path.exists(f"{res_dir}/{tag}.json"):
                 status[tag] = "done (earlier)"
                 continue
-            if deadline - time.time() < 1800:
-                status[tag] = "not started (no time left)"
+            need = max([1800] + [1.15 * h * 3600 for h in run_hours])
+            if deadline - time.time() < need:
+                status[tag] = f"not started (no time left, need {need / 3600:.1f} h)"
                 continue
             if ver in ("full", "lbr"):
                 cfg = json.load(open(f"{slca_dir}/exps/kaggle/slcapp_full_{ds}_{bb}.json"))
@@ -422,6 +424,9 @@ def main():
                     cfg[k] = json.loads(v)
                 except json.JSONDecodeError:
                     cfg[k] = v
+            if int(cfg.get("lora_rank", 0)) > 0 and "lora" not in cfg["convnet_type"]:  # LoRA backbone
+                cfg["convnet_type"] = cfg["convnet_type"].replace("vit-b-p16", "vit-b-p16-lora", 1)
+                cfg["full_ft"] = False
             cfg["seed"] = [seed]
             cfg["prefix"] = f"kaggle_s{seed}"
             cfg_path = f"{slca_dir}/exps/kaggle/run_{tag}.json"
@@ -435,7 +440,8 @@ def main():
                 rc = subprocess.run([sys.executable, "main.py", "--config", cfg_path], cwd=slca_dir,
                                     stdout=f, stderr=subprocess.STDOUT, env=env).returncode
             curve = parse_log(log)
-            if rc == 0 and curve and len(curve) == 10:
+            run_hours.append((time.time() - t1) / 3600)
+            if rc == 0 and curve and len(curve) >= 10:
                 diag = [l.split("[DIAG] ", 1)[1].strip() for l in open(log, errors="ignore") if "[DIAG] " in l]
                 json.dump({"version": ver + (f"-{a.tag}" if a.tag else ""), "dataset": ds, "backbone": bb,
                            "seed": seed, "curve": curve, "diag": diag, "set": a.set, "heads": parse_heads(log),

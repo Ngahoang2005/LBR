@@ -40,3 +40,67 @@ Lệnh: `slca_kaggle.py --version lbr --tag v3 --set drift=procrustes mlp_lr_mul
   `xp/*` = CA không co (như v2b), `xps/*` = CA có co (như head báo cáo); đuôi `heur` = scale SLCA++, `none` = bỏ scale,
   `mu0.01/0.03/0.05` = quét cường độ scale cố định (chỉ để chẩn đoán), `dcal` = scale hiệu chỉnh bằng drift mô phỏng, `dcal0` = cùng cách khớp nhưng không mô phỏng drift.
 - `dcal`: sai số của phép bù drift ở x' được đo mỗi task bằng leave-one-class-out trên ảnh task hiện tại (ρ_t, đơn vị phương sai trong lớp). Lớp học ở task τ có sai số tích luỹ γ = Σ_{k>τ} ρ_k. Tạo mẫu kiểm định x' ~ N(μ_c + δ, Σ_c), δ ~ N(0, γ_c Σ_c), đẩy qua block cuối hiện tại, rồi khớp scale cho từng task cũ + một nhiệt độ chung bằng CE cân bằng lớp. Không dùng ảnh cũ, không dùng đặc trưng train thật của task mới (khác `calib` của v2).
+
+## LBR v4 (tag `v4`): lõi v1 + đo sai số drift tích luỹ thật cho scale suy luận
+Lệnh: `slca_kaggle.py --version lbr --tag v4 --set drift=procrustes`
+- Backbone = lõi v1 (x' + bù drift Procrustes): không MLP học chậm, không loss neo, không `res_beta`, không `calib`.
+- Head báo cáo (Last/Avg chính) = CA từ x' bù drift, scale suy luận SLCA++ (đúng như v1, `lbr-xpd`). Bảng `[HEADS]` vẫn có `xp/*` và `xps/*`.
+- Kiểu scale trong `[HEADS]`: `heur`, `none`, `mu0.01` (chẩn đoán), `dcal` (LOCO cũ, để so), và hai kiểu mới:
+  - `dacc`: như `dcal` nhưng γ của tuổi k (số lần lớp đã bị bù drift) là sai số tích luỹ ĐO THẬT, không phải tổng LOCO từng bước.
+  - `dsys`: thêm phần có hệ thống của sai số đo được: mean các lớp cùng task co về tâm task (κ), cả task lệch chung (goff), phần còn lại (gres), độ trải trong lớp tăng (η).
+- Cách đo (không dùng ảnh cũ): sau mỗi task lưu backbone (fp16, file tạm ~170 MB, xoá khi xong run). Đầu task t, ảnh của task t chưa được học bởi θ_0..θ_{t-1}, giống hệt lớp cũ, và chưa dùng để khớp phép bù 1..t-1. Với mỗi j, lấy x' dưới θ_j, cho qua các phép bù j+1..t-1 đã lưu, so với x' thật dưới θ_{t-1} → sai số theo tuổi k = t-1-j. Tuổi lớn hơn phần đã đo thì ngoại suy tuyến tính theo tuổi (log κ, log η cũng tuyến tính).
+- Dòng `[HEADS] task t measured drift error, age k` ghi số đo; `[DIAG] drift error x' task τ: TRUE ... | PRED ...` (sau task cuối) so sai số thật của lớp cũ (dùng ảnh train cũ, chỉ để chẩn đoán) với số dự đoán; `[DIAG] orcal` = scale khớp trên đặc trưng train thật của mọi lớp (oracle, cận trên của cách hiệu chỉnh scale).
+
+## LBR v6 (tag v6): method x' + ridge, no inference scale, extra ablations
+
+```
+%run slca_kaggle.py --version lbr --tag v6 --set drift=ridge inf_scale=none abl=true abl_alphas=[0.1,10] abl_sdc=true dacc=false --datasets cub cifar --backbone in21k
+```
+
+- Reported head: Gaussians at x', drift compensated by the ridge map (`drift_alpha` 1.0), inference scales set to 1.
+- `abl/*` heads on the same backbone: stale / Procrustes / ridge at f and x' (as v5, each in its own copy),
+  SDC (Yu et al. 2020) at f and x', and ridge at x' with `drift_alpha` 0.1 and 10.
+- `[COST]` log lines: time to fit the drift maps and transport the statistics per task.
+
+## LBR v7 (tags v7, v7t20): SLDC as drift compensator on the same backbone; 20-task sequences
+
+```
+# 10 tasks, SLDC heads (alpha1 "lin" and alpha2 "wnl") at f and x' next to ridge and stale
+%run slca_kaggle.py --version lbr --tag v7 --set drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false --datasets cub cifar --backbone in21k
+# 20 tasks: CIFAR 5/5 classes, CUB / IN-R / Cars 10/10 (Cars: 19 x 10 + 6)
+%run slca_kaggle.py --version lbr --tag v7t20 --set init_cls=5 increment=5 drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false --datasets cifar --backbone in21k
+%run slca_kaggle.py --version lbr --tag v7t20 --set init_cls=10 increment=10 drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false --datasets cub imagenetr cars --backbone in21k
+```
+
+## v8: SLDC backbone recipe (LoRA + feature distillation) and drift log
+
+- `lora_rank=4` in `--set` switches the backbone to the LoRA ViT of the same pretrained weights
+  (`convnet_type` gets `-lora`, `full_ft` off).
+- `bb_recipe=sldc` trains the backbone like SLDC's official code: LoRA parameters only, AdamW lr 1e-4
+  (head x10), wd 3e-5, cosine to lr/3, symmetric CE (0.5/0.5) on the current task's logits, feature KD
+  from the previous backbone (MSE of final features, weight `kd_gamma`=1.0, + norm MSE `kd_norm`=0.1),
+  epochs 5 (CIFAR) / 10 (IN-R) / 15 (CUB, Cars), override with `rc_epochs`.
+- `drift_log=true` logs, after every task, the per-std error |mu_hat - mu| / sqrt(tr Sigma) of the stored
+  means of all old classes vs their real means under the current backbone (real old data, measurement
+  only), for stale, main and every ablation copy, at f and x'. They appear as heads `drift/<name>`
+  (values x100; Last = after the final task).
+
+```
+# v8 LoRA + KD (SLDC recipe), 10 tasks
+--version lbr --tag v8lora --set lora_rank=4 bb_recipe=sldc drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false drift_log=true --datasets imagenetr cars cub cifar --backbone in21k --seeds 1993 1996 1997 --parallel 3
+```
+
+## Official SLDC code (beta_2 reproduction)
+
+`sldc_official/` is the official SLDC repository (github.com/raoxuan98-hash/sldc, commit 69884965), unchanged.
+`sldc_official_kaggle.py` runs it on the same bundle as `slca_kaggle.py` (same data folders, in21k / MoCo v3
+weights, seeds 1993/1996/1997, PyCIL class order). At run time it only switches auxiliary data off (paper
+Table 1 "beta_2-SLDC" rows have no auxiliary data; "+ADE" rows do), switches linear compensation (beta_1) on,
+sets the data-loader workers and makes the safetensors import optional. Each run gets its own copy of the code.
+
+```
+%run sldc_official_kaggle.py --datasets cars --backbone mocov3                      # Cars MoCo, 3 seeds
+%run sldc_official_kaggle.py --datasets imagenetr cars cub cifar --backbone in21k   # 4 datasets
+```
+Results: `sldc_results/*.json` (per-task curves of original / beta1_linear / beta2_weak_nonlinear) and
+`sldc-official` lines in the log.
