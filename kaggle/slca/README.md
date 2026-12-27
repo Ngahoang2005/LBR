@@ -104,3 +104,12 @@ sets the data-loader workers and makes the safetensors import optional. Each run
 ```
 Results: `sldc_results/*.json` (per-task curves of original / beta1_linear / beta2_weak_nonlinear) and
 `sldc-official` lines in the log.
+
+`--ridge` adds two heads to the official run (`sldc_ridge_patch.py`, imported first by the run copy of
+main_sldc.py): our ridge drift map (alpha 1.0) with Gaussians at f (`ridge_f`) and at x' pushed through
+the current last-block MLP (`ridge_xp`, the LBR method). They reuse SLDC's before/after features, cached
+noise and classifier refinement, and restore the random state afterwards, so the official heads follow
+the same random stream as without `--ridge`.
+```
+%run sldc_official_kaggle.py --ridge --tag ridge --datasets imagenetr cars cub cifar --backbone mocov3
+```

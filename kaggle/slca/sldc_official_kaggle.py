@@ -35,10 +35,11 @@ PAPER = {("cifar", "mocov3"): (85.16, 90.30), ("imagenetr", "mocov3"): (73.01, 7
          ("cifar", "in21k"): (90.98, 94.20), ("imagenetr", "in21k"): (79.54, 83.96),
          ("cub", "in21k"): (85.85, 91.92), ("cars", "in21k"): (79.91, 85.11)}
 HEADS = {"Original FC Acc": "original", "Linear FC Acc": "beta1_linear",
-         "Weak Nonlinear FC Acc": "beta2_weak_nonlinear"}
+         "Weak Nonlinear FC Acc": "beta2_weak_nonlinear",
+         "Ridge F Acc": "ridge_f", "Ridge XP Acc": "ridge_xp"}  # last two: --ridge (sldc_ridge_patch.py)
 
 
-def patch(d, workers):
+def patch(d, workers, ridge=False):
     def sub(path, old, new):
         p = f"{d}/{path}"
         s = open(p).read()
@@ -51,6 +52,9 @@ def patch(d, workers):
     sub("models/sldc.py", "num_workers = 3\n", f"num_workers = {workers}\n")
     sub("convs/vits.py", "from safetensors.torch import load_file\n",  # only the MAE backbone needs it
         "try:\n    from safetensors.torch import load_file\nexcept ImportError:\n    load_file = None\n")
+    if ridge:  # extra heads: our ridge map at f and at x' (see sldc_ridge_patch.py)
+        shutil.copy(f"{HERE}/sldc_ridge_patch.py", d)
+        sub("main_sldc.py", "import argparse\n", "import argparse\nimport sldc_ridge_patch  # noqa: F401\n")
 
 
 def setup(assets):
@@ -66,12 +70,12 @@ def setup(assets):
        f"torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO GPU')\"")
 
 
-def run_dir(assets, tag, workers):
+def run_dir(assets, tag, workers, ridge=False):
     d = f"{TMP}/sldc_runs/{tag}"  # one copy per run: the code writes cached_Gaussian_samples.pt and logs to cwd
     if os.path.isdir(d):
         shutil.rmtree(d)
     shutil.copytree(SRC, d, ignore=shutil.ignore_patterns("__pycache__"))
-    patch(d, workers)
+    patch(d, workers, ridge)
     os.symlink(f"{TMP}/data", f"{d}/data")
     moco = f"{assets}/weights/mocov3-vit-base-300ep.pth"
     if os.path.exists(moco):
@@ -118,6 +122,7 @@ def main():
     ap.add_argument("--parallel", type=int, default=3)
     ap.add_argument("--extra", nargs="*", default=[], help="extra main_sldc.py arguments, e.g. --gamma_2=0.1")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--ridge", action="store_true", help="add the ridge heads at f and x' (sldc_ridge_patch.py)")
     ap.add_argument("--budget-hours", type=float, default=11.3)
     a = ap.parse_args()
 
@@ -149,7 +154,7 @@ def main():
                 status[tag] = f"not started (no time left, need {need / 3600:.1f} h)"
                 continue
             with lock:
-                d = run_dir(assets, tag, workers)
+                d = run_dir(assets, tag, workers, a.ridge)
             cmd = [sys.executable, "main_sldc.py", f"--dataset={DSNAME[ds]}", f"--convnet_type={CONV[bb]}",
                    "--gamma_norm=0.1", "--gamma_kd=1.0", "--smart_defaults", "--seed", str(seed)] + a.extra
             log = f"{out_dir}/{tag}.txt"
