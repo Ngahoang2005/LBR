@@ -130,3 +130,13 @@ the same random stream as without `--ridge`.
 ```
 %run sldc_official_kaggle.py --ridge --tag ridge --datasets imagenetr cars cub cifar --backbone mocov3
 ```
+
+## v11: share of the drift at f that comes from the last-block MLP
+
+`mlp_log=true` logs `[MLPDRIFT]` after every task: real old train images (measurement only), old x' pushed through the
+current last-block MLP vs the current f, for one task ("step") and since the class was learned ("cum", per class age).
+`quiet_eval=true` skips the accuracies printed during training. CA with the true statistics at f and at x' is already in the
+`[DIAG]` lines (`OrG_f`, `OrG_xp`) after the last task.
+```
+--version lbr --tag v11 --set drift=ridge inf_scale=none heads_eval=false mlp_log=true quiet_eval=true --datasets cars --backbone in21k --seeds 1993 --parallel 1 --echo
+```

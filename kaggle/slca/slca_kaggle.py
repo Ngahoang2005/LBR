@@ -496,7 +496,7 @@ def main():
                 for line in p.stdout:
                     f.write(line)
                     f.flush()
-                    if a.echo and re.search(r"\[DRIFTAGE\]|\[HEADS\] (task \d+: |failed|task \d+ abl/\S+ failed)|top1 curve", line):
+                    if a.echo and re.search(r"\[DRIFTAGE\]|\[MLPDRIFT\]|\[DIAG\] CA |Learning on|\[HEADS\] (task \d+: |failed|task \d+ abl/\S+ failed)|top1 curve", line):
                         print(f"[{tag}] {line.split('=> ', 1)[-1].strip()[:4000]}", flush=True)
                 rc = p.wait()
             curve = parse_log(log)

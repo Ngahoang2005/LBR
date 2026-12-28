@@ -91,6 +91,15 @@ Config keys (all optional):
   drift_log also logs, after every task, the per-std mean error and the relative covariance error
   |Sigma_hat - Sigma|_F / |Sigma|_F of the stored statistics, per class age (age = current task - task the
   class was learned in), as [DRIFTAGE] lines.
+  --- v11 (how much of the drift at f comes from the last-block MLP) ---
+  mlp_log     false     after every task, on the REAL train images of all old classes (measurement only), with
+                        x' = input of the last-block MLP and psi_t = that MLP + final norm after task t:
+                          total = |f_t - f_s|^2,  rem = |f_t - psi_t(x'_s)|^2,  mlp = |psi_t(x'_s) - f_s|^2
+                        rem is what is left when old x' go through the current MLP, i.e. what still has to be
+                        estimated. s = t-1 ("step") and s = task the class was learned in ("cum", per class age).
+                        Logged as [MLPDRIFT]: per dataset sums over images ("img") and over class means ("mean"),
+                        rem/total and mlp/total in %, plus the per-std class-mean errors (x100) of f_s and psi_t(x'_s).
+  quiet_eval  false     skip the train/test accuracies printed during training (time only)
   In v6 the abl/*_proc and abl/*_ridge heads always use their own copies (procrustes and ridge with
   drift_alpha), whatever the main drift is, so their names keep the v5 meaning.
   dacc_snaps  12        max number of backbone snapshots kept (oldest dropped); stored as fp16 files
@@ -188,6 +197,9 @@ class SLCALBR(SLCApp):
                          f"kd {self.kd_gamma}, kd_norm {self.kd_norm}, trainable "
                          f"{sum(p.numel() for p in self._network.convnet.parameters() if p.requires_grad)}")
         self.drift_log = bool(args.get("drift_log", False))
+        self.mlp_log = bool(args.get("mlp_log", False))
+        self.quiet_eval = bool(args.get("quiet_eval", False))
+        self._ml = None  # features of all seen train images: first (when learned) and previous task
         logging.info(f"[LBR v2] mlp_lr_mult={self.mlp_lr_mult} anchor_lambda={self.anchor_lambda} "
                      f"res_beta={self.res_beta} res_k={self.res_k} calib={self.calib}")
         logging.info(f"[LBR] ca_source={self.ca_source} drift={self.drift} alpha={self.drift_alpha} "
@@ -228,6 +240,47 @@ class SLCALBR(SLCApp):
         blk = cn.blocks[-1]
         return cn.pre_logits(cn.norm(x + blk.mlp(blk.norm2(x))))
 
+    def _compute_accuracy(self, model, loader):
+        return 0.0 if self.quiet_eval else super()._compute_accuracy(model, loader)
+
+    @torch.no_grad()
+    def _mlp_drift(self):
+        """[MLPDRIFT]: share of the drift at f that disappears when old x' are pushed through the current MLP."""
+        K, t, b = self._known_classes, self._cur_task, self._task_bounds()
+        Fn, Xn, Y = self._extract_both(self._loader(0, self._total_classes))
+
+        def push(X):
+            return torch.cat([self._push(x.to(self._device)).float().cpu() for x in X.split(4096)])
+
+        if self._ml is not None:
+            n = len(self._ml["y"])
+            assert torch.equal(self._ml["y"], Y[:n]), "image order changed"
+            F_t, y = Fn[:n].double(), Y[:n]
+            chk = ((push(Xn[:n]).double() - F_t).norm(dim=1) / F_t.norm(dim=1)).max().item()
+            age = torch.tensor([t - next(j for j in range(len(b) - 1) if b[j] <= c < b[j + 1]) for c in range(K)])
+            cm = lambda Z: torch.stack([Z[y == c].mean(0) for c in range(K)])
+            M = cm(F_t)
+            sd = torch.stack([((F_t[y == c] - M[c]) ** 2).sum(1).mean().sqrt() for c in range(K)])
+            for kind, fk, xk in (("step", "fp", "xp"), ("cum", "f0", "x0")):
+                Fo, G = self._ml[fk].double(), push(self._ml[xk]).double()
+                parts = []
+                for lev, A, B, C in (("img", F_t, Fo, G), ("mean", M, cm(Fo), cm(G))):
+                    tot, rem, mlp = ((A - B) ** 2).sum(1), ((A - C) ** 2).sum(1), ((C - B) ** 2).sum(1)
+                    ag = age if lev == "mean" else age[y]
+                    row = lambda m: (f"{100 * float(rem[m].sum() / tot[m].sum()):.1f}/"
+                                     f"{100 * float(mlp[m].sum() / tot[m].sum()):.1f}")
+                    parts.append(f"{lev} rem/mlp % all {row(ag > 0)} ages " +
+                                 " ".join(row(ag == a) for a in range(1, t + 1)))
+                    if lev == "mean":
+                        pr = lambda e: " ".join(f"{100 * float((e.sqrt() / sd)[m].mean()):.1f}"
+                                                for m in [ag > 0] + [ag == a for a in range(1, t + 1)])
+                        parts.append(f"per-std f_old {pr(tot)} pushed {pr(rem)}")
+                logging.info(f"[MLPDRIFT] task {t} {kind} " + " | ".join(parts) + f" | check {chk:.1e}")
+        n = 0 if self._ml is None else len(self._ml["y"])
+        f0 = Fn if n == 0 else torch.cat([self._ml["f0"], Fn[n:]])
+        x0 = Xn if n == 0 else torch.cat([self._ml["x0"], Xn[n:]])
+        self._ml = dict(y=Y, f0=f0, x0=x0, fp=Fn, xp=Xn)
+
     # ------------------------------------------------------------------ training hooks
     def incremental_train(self, data_manager):
         self._dm = data_manager
@@ -236,6 +289,12 @@ class SLCALBR(SLCApp):
             self._set_scales(self._network.fc, [1.0] * len(self._network.fc.scales))
         if self.calib and self._cur_task > 0:
             self._calibrate(self._network.fc, self.task_sizes[0], log=True)
+        if self.mlp_log:
+            try:
+                self._mlp_drift()
+            except Exception as e:  # never lose the run because of the measurement
+                logging.info(f"[MLPDRIFT] failed: {e!r}")
+                self.mlp_log = False
         if self.heads_eval:
             main_state = copy.deepcopy(self._network.fc.state_dict())
             try:
