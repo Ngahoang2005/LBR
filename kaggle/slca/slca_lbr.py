@@ -237,9 +237,11 @@ class SLCALBR(SLCApp):
         if self.calib and self._cur_task > 0:
             self._calibrate(self._network.fc, self.task_sizes[0], log=True)
         if self.heads_eval:
+            main_state = copy.deepcopy(self._network.fc.state_dict())
             try:
                 self._heads_step(data_manager)
             except Exception as e:  # never lose the run because of the extra heads
+                self._network.fc.load_state_dict(main_state)  # the reported classifier, not a half-trained head
                 logging.info(f"[HEADS] failed: {e!r}")
                 self.heads_eval = False
         if self._snapdir is not None and self._cur_task == data_manager.nb_tasks - 1:
@@ -677,18 +679,25 @@ class SLCALBR(SLCApp):
 
     def _chol(self, cov):
         """Cholesky factor (float32, on device); same factor MultivariateNormal would use when cov is
-        PD, otherwise cov is symmetrised and jittered until it is (e.g. ridge-transported covariances)."""
+        PD, otherwise cov is symmetrised and jittered until it is (e.g. ridge-transported covariances).
+        info == 0 is not enough: for nearly singular covariances (LDC) the factor can still be rejected by
+        MultivariateNormal, so its own validity test (finite, positive diagonal) is applied as well."""
+        def valid(L, info):
+            return info.item() == 0 and bool(torch.isfinite(L).all()) and bool((torch.diagonal(L) > 0).all())
+
         c = cov.float().to(self._device)
+        if not bool(torch.isfinite(c).all()):
+            raise ValueError("covariance has non-finite entries")
         L, info = torch.linalg.cholesky_ex(c)
-        if info.item() == 0:
-            return L
+        if valid(L, info):
+            return L.tril()
         c = (c + c.t()) / 2
         eye = torch.eye(c.size(0), device=c.device)
         eps = 1e-6 * float(torch.diagonal(c).mean().clamp(min=1e-8))
         while True:
             L, info = torch.linalg.cholesky_ex(c + eps * eye)
-            if info.item() == 0:
-                return L
+            if valid(L, info):
+                return L.tril()
             eps *= 10
 
     def _stage2_compact_classifier(self, task_size):
@@ -1034,7 +1043,12 @@ class SLCALBR(SLCApp):
             if self.abl:
                 for v, kw in self._abl_variants().items():
                     fc.load_state_dict(fc.old_state_dict)
-                    self._ca_loop(fc, self.task_sizes[0], **kw)
+                    try:
+                        self._ca_loop(fc, self.task_sizes[0], **kw)
+                    except Exception as e:  # one broken compensator must not stop the other heads
+                        logging.info(f"[HEADS] task {t} abl/{v} failed: {repr(e)[:200]}")
+                        res[f"abl/{v}/heur"] = res[f"abl/{v}/none"] = float("nan")
+                        continue
                     fc.update_scale()
                     res[f"abl/{v}/heur"] = self._acc(fc, Fte, Yte)
                     self._set_scales(fc, [1.0] * len(fc.scales))

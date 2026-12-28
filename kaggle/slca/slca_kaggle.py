@@ -324,6 +324,10 @@ def drift_age_lines(rows):
     lines = []
     for vdb in sorted({k[:3] for k in rows if rows[k].get("drift_age")}):
         rs = [rows[k] for k in sorted(rows) if k[:3] == vdb and rows[k].get("drift_age")]
+        # a run whose measurement stopped early would mix different "final" tasks
+        rs = [r for r in rs if max(e["task"] for e in r["drift_age"]) == len(r["curve"]) - 1]
+        if not rs:
+            continue
         lines += ["", f"Drift error by class age, {' '.join(map(str, vdb))} ({len(rs)} seeds). "
                   "mean = |mu_hat - mu| / sqrt(tr Sigma) x100, cov = |Sigma_hat - Sigma|_F / |Sigma|_F x100.", "",
                   "| key | when | ages | mean | cov |", "|---|---|---|---|---|"]
@@ -374,16 +378,17 @@ def summarize(res_dirs, out_md):
     hk = sorted({k[:3] for k in rows if rows[k].get("heads")})
     if hk:  # v3: several heads on the same backbone
         lines += ["Heads on the same backbone (Last / Avg, mean ± std over seeds):", "",
-                  "| version | dataset | backbone | head | Last | Avg |", "|---|---|---|---|---|---|"]
+                  "| version | dataset | backbone | head | seeds | Last | Avg |", "|---|---|---|---|---|---|---|"]
         for ver, ds, bb in hk:
             rs = [rows[k] for k in sorted(rows) if k[:3] == (ver, ds, bb) and rows[k].get("heads")]
             for h in sorted(rs[0]["heads"]):
-                cs = [r["heads"][h] for r in rs if len(r["heads"].get(h, [])) == len(r["curve"])]
+                cs = [r["heads"][h] for r in rs if len(r["heads"].get(h, [])) == len(r["curve"])
+                      and all(x == x for x in r["heads"][h])]  # complete curves without nan (failed head)
                 if not cs:
                     continue
                 last = [c[-1] for c in cs]
                 avg = [sum(c) / len(c) for c in cs]
-                lines.append(f"| {ver} | {ds} | {bb} | {h} | {fmt(last)} | {fmt(avg)} |")
+                lines.append(f"| {ver} | {ds} | {bb} | {h} | {len(cs)}/{len(rs)} | {fmt(last)} | {fmt(avg)} |")
         lines.append("")
     lines += drift_age_lines(rows)
     lines.append("")
