@@ -305,6 +305,52 @@ def parse_heads(path):
     return out
 
 
+def parse_drift_age(path):
+    """[DRIFTAGE] task t key ages [..] mean [..] cov [..] lines of slca_lbr.py (v10) -> list of dicts."""
+    out = []
+    for line in open(path, errors="ignore"):
+        m = re.search(r"\[DRIFTAGE\] task (\d+) (\S+) ages \[(.*?)\] mean \[(.*?)\] cov \[(.*?)\]", line)
+        if m:
+            f = lambda g: [float(x) for x in g.split(",") if x.strip()]
+            out.append(dict(task=int(m.group(1)), key=m.group(2), ages=[int(a) for a in f(m.group(3))],
+                            mean=f(m.group(4)), cov=f(m.group(5))))
+    return out
+
+
+def drift_age_lines(rows):
+    """Per (version, dataset, backbone) and stored-stats key: errors by class age, mean over seeds,
+    after the final task and averaged over all tasks."""
+    import statistics as st
+    lines = []
+    for vdb in sorted({k[:3] for k in rows if rows[k].get("drift_age")}):
+        rs = [rows[k] for k in sorted(rows) if k[:3] == vdb and rows[k].get("drift_age")]
+        lines += ["", f"Drift error by class age, {' '.join(map(str, vdb))} ({len(rs)} seeds). "
+                  "mean = |mu_hat - mu| / sqrt(tr Sigma) x100, cov = |Sigma_hat - Sigma|_F / |Sigma|_F x100.", "",
+                  "| key | when | ages | mean | cov |", "|---|---|---|---|---|"]
+        keys = sorted({e["key"] for r in rs for e in r["drift_age"]})
+        for k in keys:
+            for when in ("final", "all"):
+                acc = {}
+                for r in rs:
+                    es = [e for e in r["drift_age"] if e["key"] == k]
+                    if not es:
+                        continue
+                    if when == "final":
+                        tmax = max(e["task"] for e in es)
+                        es = [e for e in es if e["task"] == tmax]
+                    per = {}
+                    for e in es:
+                        for a, mv, cv in zip(e["ages"], e["mean"], e["cov"]):
+                            per.setdefault(a, []).append((mv, cv))
+                    for a, v in per.items():
+                        acc.setdefault(a, []).append((st.mean(x[0] for x in v), st.mean(x[1] for x in v)))
+                ages = sorted(acc)
+                mv = [round(st.mean(x[0] for x in acc[a]), 1) for a in ages]
+                cv = [round(st.mean(x[1] for x in acc[a]), 1) for a in ages]
+                lines.append(f"| {k} | {when} | {ages} | {mv} | {cv} |")
+    return lines
+
+
 def summarize(res_dirs, out_md):
     rows = {}
     for d in res_dirs:
@@ -339,6 +385,8 @@ def summarize(res_dirs, out_md):
                 avg = [sum(c) / len(c) for c in cs]
                 lines.append(f"| {ver} | {ds} | {bb} | {h} | {fmt(last)} | {fmt(avg)} |")
         lines.append("")
+    lines += drift_age_lines(rows)
+    lines.append("")
     for k in sorted(rows):
         lines.append(f"- {k[0]} {k[1]} {k[2]} seed {k[3]}: curve {rows[k]['curve']}  ({rows[k]['hours']:.2f} h)")
     txt = "\n".join(lines)
@@ -445,6 +493,7 @@ def main():
                 diag = [l.split("[DIAG] ", 1)[1].strip() for l in open(log, errors="ignore") if "[DIAG] " in l]
                 json.dump({"version": ver + (f"-{a.tag}" if a.tag else ""), "dataset": ds, "backbone": bb,
                            "seed": seed, "curve": curve, "diag": diag, "set": a.set, "heads": parse_heads(log),
+                           "drift_age": parse_drift_age(log),
                            "hours": (time.time() - t1) / 3600}, open(f"{res_dir}/{tag}.json", "w"))
                 status[tag] = f"done: Last {curve[-1]:.2f}, Avg {sum(curve) / len(curve):.2f}"
                 for l in diag:

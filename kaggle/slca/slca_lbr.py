@@ -75,6 +75,22 @@ Config keys (all optional):
                                  10 d samples pushed through T(x/|x|) |x| (+1e-3 I)
                         No auxiliary data and no KD (both change what SLDC adds beyond the compensator).
   sldc_gamma1 1e-4      sldc_alpha_t 1.0      sldc_gamma2 0.5      sldc_steps 5000
+  --- v10 (LDC as drift compensator; drift error by class age) ---
+  abl_ldc     false     extra ablation heads abl/f_ldc and abl/xp_ldc: Learnable Drift Compensation
+                        (Gomez-Villa et al., ECCV 2024, github.com/alviur/ldc) at f / x', each in its own copy:
+                        a new Linear(d, d, bias=False) per task (default PyTorch init), trained 20 epochs with
+                        Adam 1e-3, batch 128, MSE(P f_old, f_new) on the current task's train images, then
+                        mu <- P mu. As in the official code. Differences: features are the cached test-transform
+                        features of the train images (no augmentation), and covariances are transported too
+                        (Sigma <- P Sigma P^T), because CA samples Gaussians while LDC only keeps prototypes.
+                        Uses its own random generator, so the other heads are unchanged.
+  ldc_epochs 20         ldc_lr 1e-3           ldc_bs 128
+  abl_ldc_eye false     extra heads abl/f_ldc_eye, abl/xp_ldc_eye: the same LDC projector initialised at the
+                        identity (not in the official code; a stronger variant when 20 epochs from a random
+                        init are not enough in d=768)
+  drift_log also logs, after every task, the per-std mean error and the relative covariance error
+  |Sigma_hat - Sigma|_F / |Sigma|_F of the stored statistics, per class age (age = current task - task the
+  class was learned in), as [DRIFTAGE] lines.
   In v6 the abl/*_proc and abl/*_ridge heads always use their own copies (procrustes and ridge with
   drift_alpha), whatever the main drift is, so their names keep the v5 meaning.
   dacc_snaps  12        max number of backbone snapshots kept (oldest dropped); stored as fp16 files
@@ -145,6 +161,11 @@ class SLCALBR(SLCApp):
         self.sldc_alpha_t = float(args.get("sldc_alpha_t", 1.0))
         self.sldc_gamma2 = float(args.get("sldc_gamma2", 0.5))
         self.sldc_steps = int(args.get("sldc_steps", 5000))
+        self.abl_ldc = bool(args.get("abl_ldc", False))
+        self.abl_ldc_eye = bool(args.get("abl_ldc_eye", False))
+        self.ldc_epochs = int(args.get("ldc_epochs", 20))
+        self.ldc_lr = float(args.get("ldc_lr", 1e-3))
+        self.ldc_bs = int(args.get("ldc_bs", 128))
         self._alts = None  # ablation copies: name -> dict(fm, fc, xm, xc) (missing keys: not kept)
         self._xmaps = {}  # task -> (m, m2, A) drift map at x' fitted at that task
         self._prof = {}  # age -> measured drift-error stats (latest measurement)
@@ -299,23 +320,38 @@ class SLCALBR(SLCApp):
         backbone (real old data, measurement only): mean over classes of |mu_hat - mu| / sqrt(tr Sigma)."""
         K, out = self._known_classes, {}
         stats = {"f_stale": self._stale["fm"], "xp_stale": self._stale["xm"]}
+        covs = {"f_stale": self._stale["fc"], "xp_stale": self._stale["xc"]}
         if self.drift != "none":
             stats["f_main"] = torch.from_numpy(self._class_means).double()
             stats["xp_main"] = self._xm
+            covs["f_main"], covs["xp_main"] = self._class_covs, self._xc
         for n, R in (self._alts or {}).items():
             if "fm" in R:
                 stats[f"f_{n}"] = R["fm"]
+                covs[f"f_{n}"] = R.get("fc", self._stale["fc"])
             if "xm" in R:
                 stats[f"xp_{n}"] = R["xm"]
+                covs[f"xp_{n}"] = R.get("xc", self._stale["xc"])
         if K == 0:
             return {k: 0.0 for k in stats}
+        t, b = self._cur_task, self._task_bounds()
+        age = torch.tensor([t - next(j for j in range(len(b) - 1) if b[j] <= c < b[j + 1]) for c in range(K)])
+        ages = sorted(set(age.tolist()))
         Fo, Xo, Yo = self._extract_both(self._loader(0, K))
         for src, Z in (("f", Fo), ("xp", Xo)):
             mu = torch.stack([Z[Yo == c].double().mean(0) for c in range(K)])
             sd = torch.stack([((Z[Yo == c].double() - mu[c]) ** 2).sum(1).mean().sqrt() for c in range(K)])
+            Cr = [torch.cov(Z[Yo == c].double().t()) for c in range(K)]
             for k, m in stats.items():
-                if k.startswith(src + "_"):
-                    out[k] = float(((m[:K].double() - mu).norm(dim=1) / sd).mean())
+                if not k.startswith(src + "_"):
+                    continue
+                e = (m[:K].double() - mu).norm(dim=1) / sd
+                out[k] = float(e.mean())
+                C = covs[k]
+                ce = torch.stack([(C[c].double() - Cr[c]).norm() / Cr[c].norm().clamp(min=1e-12) for c in range(K)])
+                logging.info(f"[DRIFTAGE] task {t} {k} ages {ages} mean "
+                             f"{[round(float(e[age == a].mean()) * 100, 2) for a in ages]} cov "
+                             f"{[round(float(ce[age == a].mean()) * 100, 2) for a in ages]}")
         return out
 
     def _stage1_v2(self, train_loader, test_loader):
@@ -414,6 +450,12 @@ class SLCALBR(SLCApp):
                         R[mk][:K] = R[mk][:K] @ W
                         R[ck][:K] = (W.t() @ R[ck][:K].double() @ W + 1e-2 * torch.eye(W.size(0), dtype=W.dtype)).float()
                         continue
+                    if method in ("ldc", "ldc_eye"):
+                        M = self._ldc_map(old[i], new[i], name=mk, eye=method == "ldc_eye")
+                        R[mk][:K] = R[mk][:K].double() @ M
+                        if ck in R:
+                            R[ck][:K] = (M.t() @ R[ck][:K].double() @ M).float()
+                        continue
                     if method == "sldc_wnl":
                         R[mk][:K], R[ck][:K] = self._sldc_wnl(R[mk][:K], R[ck][:K], old[i], new[i])
                         continue
@@ -465,6 +507,8 @@ class SLCALBR(SLCApp):
         if name == "sdc":
             return "sdc", None
         if name.startswith("sldc_"):
+            return name, None
+        if name in ("ldc", "ldc_eye"):
             return name, None
         if name == "proc":
             return "procrustes", self.drift_alpha
@@ -530,6 +574,33 @@ class SLCALBR(SLCApp):
                      f"weights {[round(v, 3) for v in a]}")
         return mu_n, cov_n
 
+    def _ldc_map(self, Xo, Xn, name="", eye=False):
+        """LDC (official code): projector P = Linear(d, d, bias=False), default init, Adam, MSE(P(f_old), f_new).
+        Returns M = P.weight^T (row convention: f_new ~ f_old @ M), float64 on cpu."""
+        dev, d = self._device, Xo.size(1)
+        X, Y = Xo.float().to(dev), Xn.float().to(dev)
+        g = torch.Generator(device="cpu").manual_seed(4321 + self._cur_task)
+        P = torch.nn.Linear(d, d, bias=False).to(dev)
+        with torch.no_grad():  # nn.Linear default init (kaiming_uniform a=sqrt(5) -> U(-1/sqrt(d), 1/sqrt(d)))
+            b = 1.0 / np.sqrt(d)
+            W0 = torch.rand(d, d, generator=g) * 2 * b - b  # drawn in both cases: same random stream
+            P.weight.copy_((torch.eye(d) if eye else W0).to(dev))
+        opt = optim.Adam(P.parameters(), lr=self.ldc_lr)
+        n = X.size(0)
+        for _ in range(self.ldc_epochs):
+            perm = torch.randperm(n, generator=g).to(dev)
+            for s in range(0, n, self.ldc_bs):
+                idx = perm[s:s + self.ldc_bs]
+                loss = F.mse_loss(P(X[idx]), Y[idx])
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+        with torch.no_grad():
+            mse = F.mse_loss(P(X), Y).item()
+            base = F.mse_loss(X, Y).item()
+        logging.info(f"[LDC] task {self._cur_task} {name}{' eye' if eye else ''} d={d}: final mse {mse:.5f} (identity {base:.5f})")
+        return P.weight.detach().t().double().cpu()
+
     def _sdc_shift(self, mu, Xo, Xn):
         """SDC: per-class drift = Gaussian-kernel weighted mean displacement of current-task samples."""
         Xo, Xn, mu = Xo.double(), Xn.double(), mu.double()
@@ -572,9 +643,11 @@ class SLCALBR(SLCApp):
             self._stale = {k: torch.cat([self._stale[k][:K], v]) for k, v in new.items()}
         if self.abl and self.drift != "none":
             names = (["proc"] if self.abl_proc else []) + ["ridge"] + [f"ridge_a{a:g}" for a in self.abl_alphas] + \
-                (["sdc"] if self.abl_sdc else []) + [f"sldc_{v}" for v in self.abl_sldc]
+                (["sdc"] if self.abl_sdc else []) + [f"sldc_{v}" for v in self.abl_sldc] + \
+                (["ldc"] if self.abl_ldc else []) + (["ldc_eye"] if self.abl_ldc_eye else [])
             full = ("fm", "fc", "xm", "xc")
-            keep = {"proc": full, "ridge": full, "sdc": ("fm", "xm"), "sldc_lin": full, "sldc_wnl": full}
+            keep = {"proc": full, "ridge": full, "sdc": ("fm", "xm"), "sldc_lin": full, "sldc_wnl": full,
+                    "ldc": full, "ldc_eye": full}
             if self._alts is None:
                 self._alts = {n: {} for n in names}
             for n in names:

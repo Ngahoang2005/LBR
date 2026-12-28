@@ -90,6 +90,23 @@ Lệnh: `slca_kaggle.py --version lbr --tag v4 --set drift=procrustes`
 --version lbr --tag v8lora --set lora_rank=4 bb_recipe=sldc drift=ridge inf_scale=none abl=true abl_proc=false abl_sldc=lin,wnl dacc=false drift_log=true --datasets imagenetr cars cub cifar --backbone in21k --seeds 1993 1996 1997 --parallel 3
 ```
 
+## v10: LDC as drift compensator, drift error by class age
+
+- `abl_ldc=true` adds heads `abl/f_ldc`, `abl/xp_ldc`: Learnable Drift Compensation (Gomez-Villa et al.,
+  ECCV 2024, github.com/alviur/ldc) as in the official code: a new `Linear(d, d, bias=False)` per task with the
+  default PyTorch init, Adam 1e-3, 20 epochs, batch 128, MSE(P f_old, f_new) on the current task's train
+  images, then mu <- P mu. Differences: cached test-transform features (no augmentation) and covariances
+  transported as P Sigma P^T (CA samples Gaussians; LDC only keeps prototypes).
+- `abl_ldc_eye=true` adds `abl/*_ldc_eye`: the same projector initialised at the identity.
+- `drift_log=true` now also logs `[DRIFTAGE]` lines: per class age (current task minus the task the class was
+  learned in), the per-std mean error and the relative covariance error |Sigma_hat - Sigma|_F / |Sigma|_F of
+  every stored copy. `slca_results.md` gets a table per dataset (after the final task and averaged over tasks).
+
+```
+# v10, 10 tasks (same heads as v9 + LDC)
+--version lbr --tag v10 --set drift=ridge inf_scale=none abl=true abl_sdc=true abl_sldc=lin,wnl abl_ldc=true abl_ldc_eye=true dacc=false drift_log=true --datasets cub cifar --backbone in21k --seeds 1993 1996 1997 --parallel 3
+```
+
 ## Official SLDC code (beta_2 reproduction)
 
 `sldc_official/` is the official SLDC repository (github.com/raoxuan98-hash/sldc, commit 69884965), unchanged.
