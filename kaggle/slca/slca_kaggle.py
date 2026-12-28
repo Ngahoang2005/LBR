@@ -415,6 +415,7 @@ def main():
     ap.add_argument("--parallel", type=int, default=3, help="runs at once on the GPU")
     ap.add_argument("--budget-hours", type=float, default=11.3)
     ap.add_argument("--keep-ckpt", action="store_true", help="keep the final checkpoint of each run (~350 MB)")
+    ap.add_argument("--echo", action="store_true", help="print the per-task head and drift lines to the notebook log")
     a = ap.parse_args()
     if a.prepare:
         return prepare(f"{WORK}/slca_assets", set(a.skip))
@@ -489,9 +490,15 @@ def main():
             print(f"[run] start {tag} ({workers} data workers)", flush=True)
             t1 = time.time()
             env = dict(os.environ, SLCA_WORKERS=str(workers), PYTHONUNBUFFERED="1")
-            with open(log, "w") as f:
-                rc = subprocess.run([sys.executable, "main.py", "--config", cfg_path], cwd=slca_dir,
-                                    stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+            with open(log, "w") as f:  # per-task numbers are echoed: the notebook log survives a stopped session
+                p = subprocess.Popen([sys.executable, "main.py", "--config", cfg_path], cwd=slca_dir, text=True,
+                                     errors="ignore", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+                for line in p.stdout:
+                    f.write(line)
+                    f.flush()
+                    if a.echo and re.search(r"\[DRIFTAGE\]|\[HEADS\] (task \d+: |failed|task \d+ abl/\S+ failed)|top1 curve", line):
+                        print(f"[{tag}] {line.split('=> ', 1)[-1].strip()[:4000]}", flush=True)
+                rc = p.wait()
             curve = parse_log(log)
             run_hours.append((time.time() - t1) / 3600)
             if rc == 0 and curve and len(curve) >= 10:
