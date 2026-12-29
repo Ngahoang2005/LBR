@@ -140,3 +140,8 @@ current last-block MLP vs the current f, for one task ("step") and since the cla
 ```
 --version lbr --tag v11 --set drift=ridge inf_scale=none heads_eval=false mlp_log=true quiet_eval=true --datasets cars --backbone in21k --seeds 1993 --parallel 1 --echo
 ```
+
+## Notebooks to import (v12: heads, LDC, class age and MLP share in one run)
+
+`python make_notebooks.py OUT_DIR` writes `1_chuan_bi_du_lieu.ipynb` (CPU + Internet, builds `slca_assets`) and
+`2_do_gpu.ipynb` (GPU, Internet off). The code of this folder is embedded, so run it again after every code change.

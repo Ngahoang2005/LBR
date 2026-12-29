@@ -279,7 +279,7 @@ class SLCALBR(SLCApp):
         n = 0 if self._ml is None else len(self._ml["y"])
         f0 = Fn if n == 0 else torch.cat([self._ml["f0"], Fn[n:]])
         x0 = Xn if n == 0 else torch.cat([self._ml["x0"], Xn[n:]])
-        self._ml = dict(y=Y, f0=f0, x0=x0, fp=Fn, xp=Xn)
+        self._ml = dict(y=Y, f0=f0, x0=x0, fp=Fn, xp=Xn, t=t)
 
     # ------------------------------------------------------------------ training hooks
     def incremental_train(self, data_manager):
@@ -398,7 +398,11 @@ class SLCALBR(SLCApp):
         t, b = self._cur_task, self._task_bounds()
         age = torch.tensor([t - next(j for j in range(len(b) - 1) if b[j] <= c < b[j + 1]) for c in range(K)])
         ages = sorted(set(age.tolist()))
-        Fo, Xo, Yo = self._extract_both(self._loader(0, K))
+        if self._ml is not None and self._ml["t"] == t:  # same images, same backbone: already extracted
+            n = int((self._ml["y"] < K).sum())
+            Fo, Xo, Yo = self._ml["fp"][:n], self._ml["xp"][:n], self._ml["y"][:n]
+        else:
+            Fo, Xo, Yo = self._extract_both(self._loader(0, K))
         for src, Z in (("f", Fo), ("xp", Xo)):
             mu = torch.stack([Z[Yo == c].double().mean(0) for c in range(K)])
             sd = torch.stack([((Z[Yo == c].double() - mu[c]) ** 2).sum(1).mean().sqrt() for c in range(K)])

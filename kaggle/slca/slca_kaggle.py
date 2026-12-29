@@ -317,6 +317,20 @@ def parse_drift_age(path):
     return out
 
 
+def parse_mlp_drift(path):
+    """[MLPDRIFT] lines of slca_lbr.py (v11), text after the tag."""
+    return [l.split("[MLPDRIFT] ", 1)[1].strip() for l in open(path, errors="ignore") if "[MLPDRIFT] " in l]
+
+
+def mlp_drift_lines(rows):
+    lines = []
+    for k in sorted(rows):
+        cum = [l for l in rows[k].get("mlp_drift") or [] if " cum " in l]
+        if cum:
+            lines += ["", f"Drift through the last MLP, {' '.join(map(str, k))}, last task: {cum[-1]}"]
+    return lines
+
+
 def drift_age_lines(rows):
     """Per (version, dataset, backbone) and stored-stats key: errors by class age, mean over seeds,
     after the final task and averaged over all tasks."""
@@ -391,6 +405,7 @@ def summarize(res_dirs, out_md):
                 lines.append(f"| {ver} | {ds} | {bb} | {h} | {len(cs)}/{len(rs)} | {fmt(last)} | {fmt(avg)} |")
         lines.append("")
     lines += drift_age_lines(rows)
+    lines += mlp_drift_lines(rows)
     lines.append("")
     for k in sorted(rows):
         lines.append(f"- {k[0]} {k[1]} {k[2]} seed {k[3]}: curve {rows[k]['curve']}  ({rows[k]['hours']:.2f} h)")
@@ -505,7 +520,7 @@ def main():
                 diag = [l.split("[DIAG] ", 1)[1].strip() for l in open(log, errors="ignore") if "[DIAG] " in l]
                 json.dump({"version": ver + (f"-{a.tag}" if a.tag else ""), "dataset": ds, "backbone": bb,
                            "seed": seed, "curve": curve, "diag": diag, "set": a.set, "heads": parse_heads(log),
-                           "drift_age": parse_drift_age(log),
+                           "drift_age": parse_drift_age(log), "mlp_drift": parse_mlp_drift(log),
                            "hours": (time.time() - t1) / 3600}, open(f"{res_dir}/{tag}.json", "w"))
                 status[tag] = f"done: Last {curve[-1]:.2f}, Avg {sum(curve) / len(curve):.2f}"
                 for l in diag:
